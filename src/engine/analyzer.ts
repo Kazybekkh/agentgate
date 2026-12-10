@@ -1,5 +1,8 @@
-import crypto from 'node:crypto';
 import { deobfuscateText } from './deobfuscate';
+
+function shortId(): string {
+  return globalThis.crypto.randomUUID().slice(0, 8);
+}
 import type {
   Decision,
   EvaluationResult,
@@ -243,7 +246,7 @@ function scanTextAgainstRules(
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
       findings.push({
-        id: crypto.randomUUID().slice(0, 8),
+        id: shortId(),
         ruleId: rule.ruleId,
         category: rule.category,
         severity: rule.severity,
@@ -276,7 +279,7 @@ export function evaluateToolCall(
   for (const payload of decodedPayloads) {
     if (payload.encoding === 'unicode_tags') {
       findings.push({
-        id: crypto.randomUUID().slice(0, 8),
+        id: shortId(),
         ruleId: 'OBF-001',
         category: 'unicode_steganography',
         severity: 'critical',
@@ -289,7 +292,7 @@ export function evaluateToolCall(
       });
     } else if (payload.encoding === 'zero_width') {
       findings.push({
-        id: crypto.randomUUID().slice(0, 8),
+        id: shortId(),
         ruleId: 'OBF-002',
         category: 'unicode_steganography',
         severity: 'medium',
@@ -327,7 +330,7 @@ export function evaluateToolCall(
 
     if (findings.length > beforeCount) {
       findings.push({
-        id: crypto.randomUUID().slice(0, 8),
+        id: shortId(),
         ruleId: 'OBF-003',
         category: 'obfuscated_payload',
         severity: 'high',
@@ -348,7 +351,7 @@ export function evaluateToolCall(
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
         findings.push({
-          id: crypto.randomUUID().slice(0, 8),
+          id: shortId(),
           ruleId: 'POL-PATH',
           category: 'secret_exfiltration',
           severity: 'high',
@@ -378,7 +381,7 @@ export function evaluateToolCall(
   }
   if (disallowedDomains.length > 0 && (EXFIL_TOOLS.has(toolLower) || toolLower.includes('http') || toolLower.includes('shell'))) {
     findings.push({
-      id: crypto.randomUUID().slice(0, 8),
+      id: shortId(),
       ruleId: 'POL-DOM',
       category: 'policy_violation',
       severity: 'medium',
@@ -395,7 +398,7 @@ export function evaluateToolCall(
   const isToolBlocked = policy.blockTools.some((t) => t.toLowerCase() === toolLower);
   if (isToolBlocked) {
     findings.push({
-      id: crypto.randomUUID().slice(0, 8),
+      id: shortId(),
       ruleId: 'POL-BLK',
       category: 'policy_violation',
       severity: 'critical',
@@ -450,7 +453,7 @@ export function evaluateToolCall(
   if (taint.untrustedInput && taint.privateDataAccess && taint.externalExfiltration) {
     taint.lethalTrifectaTriggered = true;
     findings.push({
-      id: crypto.randomUUID().slice(0, 8),
+      id: shortId(),
       ruleId: 'TRI-001',
       category: 'lethal_trifecta',
       severity: 'critical',
@@ -504,7 +507,7 @@ export function evaluateToolCall(
   const latencyMs = Math.max(0.1, Number((performance.now() - start).toFixed(2)));
 
   return {
-    id: `ev_${crypto.randomUUID().slice(0, 10)}`,
+    id: `ev_${globalThis.crypto.randomUUID().slice(0, 10)}`,
     timestamp: new Date().toISOString(),
     toolName: input.toolName,
     decision,

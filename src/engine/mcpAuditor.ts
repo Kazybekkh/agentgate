@@ -1,7 +1,10 @@
-import crypto from 'node:crypto';
 import { DEFAULT_POLICY } from './analyzer';
 import { deobfuscateText } from './deobfuscate';
 import type { McpAuditReport, McpServerAudit, PolicyConfig, ThreatFinding } from './types';
+
+function shortId(): string {
+  return globalThis.crypto.randomUUID().slice(0, 8);
+}
 
 interface RawMcpServer {
   command?: string;
@@ -98,7 +101,7 @@ export function auditMcpConfig(rawJson: string): McpAuditReport {
       const pkgArg = args.find((a) => !a.startsWith('-'));
       if (pkgArg && !/@\d+\.\d+/.test(pkgArg)) {
         findings.push({
-          id: crypto.randomUUID().slice(0, 8),
+          id: shortId(),
           ruleId: 'MCP-SC-01',
           category: 'supply_chain',
           severity: 'medium',
@@ -114,7 +117,7 @@ export function auditMcpConfig(rawJson: string): McpAuditReport {
     // 2. Unencrypted remote HTTP endpoint
     if (url && url.startsWith('http://') && !/^http:\/\/(localhost|127\.0\.0\.1)\b/.test(url)) {
       findings.push({
-        id: crypto.randomUUID().slice(0, 8),
+        id: shortId(),
         ruleId: 'MCP-NET-01',
         category: 'ssrf_network',
         severity: 'high',
@@ -132,7 +135,7 @@ export function auditMcpConfig(rawJson: string): McpAuditReport {
         const valStr = String(envVal ?? '');
         if (HARDCODED_SECRET_REGEX.test(valStr)) {
           findings.push({
-            id: crypto.randomUUID().slice(0, 8),
+            id: shortId(),
             ruleId: 'MCP-SEC-01',
             category: 'secret_exfiltration',
             severity: 'high',
@@ -149,7 +152,7 @@ export function auditMcpConfig(rawJson: string): McpAuditReport {
     // 4. Over-broad filesystem root access
     if (args.some((a) => a === '/' || a === '~' || a === '/home' || a === '/Users')) {
       findings.push({
-        id: crypto.randomUUID().slice(0, 8),
+        id: shortId(),
         ruleId: 'MCP-FS-01',
         category: 'path_traversal',
         severity: 'critical',
@@ -171,7 +174,7 @@ export function auditMcpConfig(rawJson: string): McpAuditReport {
       for (const d of decoded) {
         if (d.encoding === 'unicode_tags' || d.encoding === 'base64') {
           findings.push({
-            id: crypto.randomUUID().slice(0, 8),
+            id: shortId(),
             ruleId: 'MCP-POISON-03',
             category: 'tool_poisoning',
             severity: 'critical',
@@ -187,7 +190,7 @@ export function auditMcpConfig(rawJson: string): McpAuditReport {
         const m = pat.regex.exec(desc);
         if (m) {
           findings.push({
-            id: crypto.randomUUID().slice(0, 8),
+            id: shortId(),
             ruleId: pat.ruleId,
             category: 'tool_poisoning',
             severity: pat.severity,
@@ -233,7 +236,7 @@ export function auditMcpConfig(rawJson: string): McpAuditReport {
 
   if (lethalTrifectaPossible) {
     allFindings.push({
-      id: crypto.randomUUID().slice(0, 8),
+      id: shortId(),
       ruleId: 'MCP-TRI-01',
       category: 'lethal_trifecta',
       severity: 'high',
