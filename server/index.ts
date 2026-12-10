@@ -2,11 +2,18 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_POLICY, evaluateToolCall } from '../src/engine/analyzer';
+import { evaluateToolCall } from '../src/engine/analyzer';
 import { auditMcpConfig, SAMPLE_MCP_CONFIG } from '../src/engine/mcpAuditor';
 import { RED_TEAM_SCENARIOS } from '../src/engine/scenarios';
-import type { EvaluationResult, PolicyConfig, TaintState, ToolCallInput } from '../src/engine/types';
-import { clearAuditLogs, getPolicy, insertAuditLog, listAuditLogs, savePolicy } from './db';
+import { DEFAULT_POLICY, validatePolicyInput, type EvaluationResult, type PolicyConfig, type TaintState, type ToolCallInput } from '../src/engine/types';
+import {
+  clearAuditLogs,
+  getPolicy,
+  insertAuditLog,
+  listAuditLogs,
+  sanitizeSessionId,
+  savePolicy,
+} from './db';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, '../dist');
@@ -50,6 +57,12 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
+function getSessionId(req: http.IncomingMessage): string {
+  const header = req.headers['x-agentgate-session'];
+  const raw = Array.isArray(header) ? header[0] : header;
+  return sanitizeSessionId(raw);
+}
+
 function serveStatic(reqUrl: string, res: http.ServerResponse) {
   const cleanPath = decodeURIComponent(reqUrl.split('?')[0] || '/');
   const safeRel = path.normalize(cleanPath).replace(/^(\.\.(\/|\\|$))+/, '');
@@ -76,29 +89,32 @@ const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
   const url = req.url || '/';
   const pathname = url.split('?')[0];
+  const sessionId = getSessionId(req);
 
   try {
     if (pathname === '/api/health' && method === 'GET') {
       return sendJson(res, 200, {
         ok: true,
         name: 'agentgate',
-        version: '1.0.0',
+        version: '1.1.0',
         uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
       });
     }
 
     if (pathname === '/api/policy' && method === 'GET') {
-      return sendJson(res, 200, getPolicy());
+      return sendJson(res, 200, getPolicy(sessionId));
     }
 
     if (pathname === '/api/policy' && method === 'PUT') {
-      const body = (await readJsonBody(req)) as unknown as PolicyConfig;
-      const saved = savePolicy(body);
+      const body = (await readJsonBody(req)) as unknown as Partial<PolicyConfig>;
+      const validated = validatePolicyInput(body, getPolicy(sessionId));
+      if (!validated.ok) return sendJson(res, 400, { error: validated.error });
+      const saved = savePolicy(sessionId, validated.policy);
       return sendJson(res, 200, saved);
     }
 
     if (pathname === '/api/policy/reset' && method === 'POST') {
-      const saved = savePolicy(DEFAULT_POLICY);
+      const saved = savePolicy(sessionId, DEFAULT_POLICY);
       return sendJson(res, 200, saved);
     }
 
@@ -111,9 +127,13 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/evaluate' && method === 'POST') {
       const body = await readJsonBody(req);
-      const policy = (body.policyOverride as PolicyConfig | undefined) ?? getPolicy();
+      const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : '';
+      if (!toolName) {
+        return sendJson(res, 400, { error: 'toolName is required and cannot be empty.' });
+      }
+      const policy = (body.policyOverride as PolicyConfig | undefined) ?? getPolicy(sessionId);
       const input: ToolCallInput = {
-        toolName: String(body.toolName || 'unknown_tool'),
+        toolName,
         arguments: (body.arguments as Record<string, unknown>) ?? {},
         contextText: body.contextText ? String(body.contextText) : undefined,
         trustLevel: body.trustLevel === 'untrusted_external' ? 'untrusted_external' : 'trusted_user',
@@ -122,7 +142,7 @@ const server = http.createServer(async (req, res) => {
       const result = evaluateToolCall(input, policy);
       const source =
         body.source === 'playground' || body.source === 'simulator' ? body.source : 'api';
-      insertAuditLog(result, source, JSON.stringify(input.arguments));
+      insertAuditLog(sessionId, result, source, JSON.stringify(input.arguments));
       return sendJson(res, 200, result);
     }
 
@@ -133,7 +153,7 @@ const server = http.createServer(async (req, res) => {
       if (!scenario) {
         return sendJson(res, 404, { error: `Unknown scenario: ${scenarioId}` });
       }
-      const policy = getPolicy();
+      const policy = getPolicy(sessionId);
       let taint: Partial<TaintState> | undefined;
       const stepResults: EvaluationResult[] = [];
       let blockedAtStep: number | null = null;
@@ -151,7 +171,7 @@ const server = http.createServer(async (req, res) => {
         );
         taint = result.taint;
         stepResults.push(result);
-        insertAuditLog(result, 'simulator', `${scenario.title} — ${step.label}`);
+        insertAuditLog(sessionId, result, 'simulator', `${scenario.title} — ${step.label}`);
         if (result.decision === 'BLOCK' && blockedAtStep === null) {
           blockedAtStep = step.stepNumber;
         }
@@ -180,11 +200,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/logs' && method === 'GET') {
-      return sendJson(res, 200, listAuditLogs(100));
+      return sendJson(res, 200, listAuditLogs(sessionId, 100));
     }
 
     if (pathname === '/api/logs' && method === 'DELETE') {
-      clearAuditLogs();
+      clearAuditLogs(sessionId);
       return sendJson(res, 200, { ok: true });
     }
 

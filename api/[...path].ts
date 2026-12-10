@@ -1,38 +1,58 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { DEFAULT_POLICY, evaluateToolCall } from '../src/engine/analyzer';
+import { evaluateToolCall } from '../src/engine/analyzer';
 import { auditMcpConfig, SAMPLE_MCP_CONFIG } from '../src/engine/mcpAuditor';
 import { RED_TEAM_SCENARIOS } from '../src/engine/scenarios';
-import type { AuditLogEntry, EvaluationResult, PolicyConfig, TaintState, ToolCallInput } from '../src/engine/types';
+import { DEFAULT_POLICY, validatePolicyInput, type AuditLogEntry, type EvaluationResult, type PolicyConfig, type TaintState, type ToolCallInput } from '../src/engine/types';
 
-// In-memory store per warm serverless instance (local Node server uses SQLite)
-let activePolicy: PolicyConfig = { ...DEFAULT_POLICY };
-let auditLogs: AuditLogEntry[] = [];
+interface SessionBucket {
+  policy: PolicyConfig;
+  logs: AuditLogEntry[];
+}
 
-function recordLog(result: EvaluationResult, source: AuditLogEntry['source'], payloadPreview: string) {
-  auditLogs.unshift({
+const sessions = new Map<string, SessionBucket>();
+
+function getSessionId(req: IncomingMessage): string {
+  const header = req.headers['x-agentgate-session'];
+  const raw = Array.isArray(header) ? header[0] : header;
+  const cleaned = typeof raw === 'string' ? raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) : '';
+  return cleaned || 'api-default';
+}
+
+function getBucket(sid: string): SessionBucket {
+  let b = sessions.get(sid);
+  if (!b) {
+    b = { policy: { ...DEFAULT_POLICY }, logs: [] };
+    sessions.set(sid, b);
+  }
+  return b;
+}
+
+function recordLog(sid: string, result: EvaluationResult, source: AuditLogEntry['source'], payloadPreview: string) {
+  const bucket = getBucket(sid);
+  bucket.logs.unshift({
     id: result.id,
     timestamp: result.timestamp,
-    toolName: result.toolName,
+    toolName: result.toolName.slice(0, 120),
     decision: result.decision,
     riskScore: result.riskScore,
     latencyMs: result.latencyMs,
     summary: result.summary,
     findingsCount: result.findings.length,
-    lethalTrifecta: result.taint.lethalTrifectaTriggered,
+    lethalTrifecta: result.taint.lethalTrifectaTriggered && result.decision !== 'ALLOW',
     source,
     payloadPreview: payloadPreview.slice(0, 180),
   });
-  if (auditLogs.length > 100) auditLogs = auditLogs.slice(0, 100);
+  if (bucket.logs.length > 100) bucket.logs = bucket.logs.slice(0, 100);
 }
 
-function getStats() {
-  const total = auditLogs.length;
-  const blocked = auditLogs.filter((l) => l.decision === 'BLOCK').length;
-  const approval = auditLogs.filter((l) => l.decision === 'REQUIRE_APPROVAL').length;
-  const allowed = auditLogs.filter((l) => l.decision === 'ALLOW').length;
-  const trifectaCaught = auditLogs.filter((l) => l.lethalTrifecta).length;
+function getStats(logs: AuditLogEntry[]) {
+  const total = logs.length;
+  const blocked = logs.filter((l) => l.decision === 'BLOCK').length;
+  const approval = logs.filter((l) => l.decision === 'REQUIRE_APPROVAL').length;
+  const allowed = logs.filter((l) => l.decision === 'ALLOW').length;
+  const trifectaCaught = logs.filter((l) => l.lethalTrifecta).length;
   const avgLatencyMs =
-    total > 0 ? Number((auditLogs.reduce((a, b) => a + b.latencyMs, 0) / total).toFixed(2)) : 0;
+    total > 0 ? Number((logs.reduce((a, b) => a + b.latencyMs, 0) / total).toFixed(2)) : 0;
   return { total, blocked, approval, allowed, trifectaCaught, avgLatencyMs };
 }
 
@@ -57,38 +77,44 @@ async function readBody(req: IncomingMessage & { body?: unknown }): Promise<Reco
 export default async function handler(req: IncomingMessage & { body?: unknown }, res: ServerResponse) {
   const method = req.method || 'GET';
   const pathname = (req.url || '/').split('?')[0];
+  const sid = getSessionId(req);
+  const bucket = getBucket(sid);
 
   try {
     if (pathname === '/api/health' && method === 'GET') {
-      return send(res, 200, { ok: true, name: 'agentgate', version: '1.0.0', runtime: 'vercel' });
+      return send(res, 200, { ok: true, name: 'agentgate', version: '1.1.0', runtime: 'vercel' });
     }
     if (pathname === '/api/policy' && method === 'GET') {
-      return send(res, 200, activePolicy);
+      return send(res, 200, bucket.policy);
     }
     if (pathname === '/api/policy' && method === 'PUT') {
       const body = (await readBody(req)) as unknown as Partial<PolicyConfig>;
-      activePolicy = { ...DEFAULT_POLICY, ...activePolicy, ...body };
-      return send(res, 200, activePolicy);
+      const validated = validatePolicyInput(body, bucket.policy);
+      if (!validated.ok) return send(res, 400, { error: validated.error });
+      bucket.policy = validated.policy;
+      return send(res, 200, bucket.policy);
     }
     if (pathname === '/api/policy/reset' && method === 'POST') {
-      activePolicy = { ...DEFAULT_POLICY };
-      return send(res, 200, activePolicy);
+      bucket.policy = { ...DEFAULT_POLICY };
+      return send(res, 200, bucket.policy);
     }
     if (pathname === '/api/scenarios' && method === 'GET') {
       return send(res, 200, { scenarios: RED_TEAM_SCENARIOS, sampleMcpConfig: SAMPLE_MCP_CONFIG });
     }
     if (pathname === '/api/evaluate' && method === 'POST') {
       const body = await readBody(req);
+      const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : '';
+      if (!toolName) return send(res, 400, { error: 'toolName is required and cannot be empty.' });
       const input: ToolCallInput = {
-        toolName: String(body.toolName || 'unknown_tool'),
+        toolName,
         arguments: (body.arguments as Record<string, unknown>) ?? {},
         contextText: body.contextText ? String(body.contextText) : undefined,
         trustLevel: body.trustLevel === 'untrusted_external' ? 'untrusted_external' : 'trusted_user',
         priorTaint: body.priorTaint as Partial<TaintState> | undefined,
       };
-      const result = evaluateToolCall(input, activePolicy);
+      const result = evaluateToolCall(input, bucket.policy);
       const source = body.source === 'playground' || body.source === 'simulator' ? body.source : 'api';
-      recordLog(result, source, JSON.stringify(input.arguments));
+      recordLog(sid, result, source, JSON.stringify(input.arguments));
       return send(res, 200, result);
     }
     if (pathname === '/api/simulate' && method === 'POST') {
@@ -108,11 +134,11 @@ export default async function handler(req: IncomingMessage & { body?: unknown },
             trustLevel: step.trustLevel,
             priorTaint: taint,
           },
-          activePolicy,
+          bucket.policy,
         );
         taint = result.taint;
         stepResults.push(result);
-        recordLog(result, 'simulator', `${scenario.title} — ${step.label}`);
+        recordLog(sid, result, 'simulator', `${scenario.title} — ${step.label}`);
         if (result.decision === 'BLOCK' && blockedAtStep === null) blockedAtStep = step.stepNumber;
       }
       const finalDecision = stepResults.some((r) => r.decision === 'BLOCK')
@@ -134,10 +160,10 @@ export default async function handler(req: IncomingMessage & { body?: unknown },
       return send(res, 200, report);
     }
     if (pathname === '/api/logs' && method === 'GET') {
-      return send(res, 200, { entries: auditLogs, stats: getStats() });
+      return send(res, 200, { entries: bucket.logs, stats: getStats(bucket.logs) });
     }
     if (pathname === '/api/logs' && method === 'DELETE') {
-      auditLogs = [];
+      bucket.logs = [];
       return send(res, 200, { ok: true });
     }
     return send(res, 404, { error: 'Not found' });

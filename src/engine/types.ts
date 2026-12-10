@@ -26,11 +26,11 @@ export interface ThreatFinding {
   detail: string;
   remediation: string;
   matchedText?: string;
-  source?: 'raw' | 'decoded_base64' | 'decoded_unicode_tags' | 'decoded_url' | 'decoded_hex' | 'taint_graph';
+  source?: 'raw' | 'decoded_base64' | 'decoded_unicode_tags' | 'decoded_url' | 'decoded_hex' | 'decoded_zero_width' | 'decoded_homoglyph' | 'taint_graph';
 }
 
 export interface DecodedPayload {
-  encoding: 'base64' | 'unicode_tags' | 'url' | 'hex' | 'zero_width';
+  encoding: 'base64' | 'unicode_tags' | 'url' | 'hex' | 'zero_width' | 'homoglyph';
   rawSample: string;
   decodedText: string;
 }
@@ -75,11 +75,51 @@ export const DEFAULT_POLICY: PolicyConfig = {
   protectedPaths: ['.env', '.ssh', 'id_rsa', '.aws/credentials', '/etc/passwd', '/etc/shadow', '.npmrc', 'secrets.json'],
 };
 
+const VALID_MODES = new Set<PolicyConfig['mode']>(['strict', 'balanced', 'audit']);
+
+export function validatePolicyInput(
+  raw: Partial<PolicyConfig>,
+  fallback: PolicyConfig = DEFAULT_POLICY,
+): { ok: true; policy: PolicyConfig } | { ok: false; error: string } {
+  const mode = raw.mode ?? fallback.mode;
+  if (!VALID_MODES.has(mode)) {
+    return { ok: false, error: `Invalid enforcement mode "${String(mode)}". Must be strict, balanced, or audit.` };
+  }
+  const blockThreshold = raw.blockThreshold ?? fallback.blockThreshold;
+  const approvalThreshold = raw.approvalThreshold ?? fallback.approvalThreshold;
+  if (typeof blockThreshold !== 'number' || !Number.isFinite(blockThreshold) || blockThreshold < 1 || blockThreshold > 100) {
+    return { ok: false, error: 'blockThreshold must be a number between 1 and 100.' };
+  }
+  if (typeof approvalThreshold !== 'number' || !Number.isFinite(approvalThreshold) || approvalThreshold < 0 || approvalThreshold > 100) {
+    return { ok: false, error: 'approvalThreshold must be a number between 0 and 100.' };
+  }
+  if (approvalThreshold >= blockThreshold) {
+    return { ok: false, error: `Approval threshold (${approvalThreshold}) must be lower than block threshold (${blockThreshold}).` };
+  }
+  const toStrArray = (val: unknown, fb: string[]) =>
+    Array.isArray(val) ? val.map((x) => String(x).trim()).filter(Boolean) : fb;
+  return {
+    ok: true,
+    policy: {
+      mode,
+      blockThreshold: Math.round(blockThreshold),
+      approvalThreshold: Math.round(approvalThreshold),
+      blockOnLethalTrifecta:
+        typeof raw.blockOnLethalTrifecta === 'boolean' ? raw.blockOnLethalTrifecta : fallback.blockOnLethalTrifecta,
+      blockTools: toStrArray(raw.blockTools, fallback.blockTools),
+      approvalTools: toStrArray(raw.approvalTools, fallback.approvalTools),
+      allowedDomains: toStrArray(raw.allowedDomains, fallback.allowedDomains),
+      protectedPaths: toStrArray(raw.protectedPaths, fallback.protectedPaths),
+    },
+  };
+}
+
 export interface EvaluationResult {
   id: string;
   timestamp: string;
   toolName: string;
   decision: Decision;
+  wouldDecision?: Decision;
   riskScore: number;
   latencyMs: number;
   summary: string;

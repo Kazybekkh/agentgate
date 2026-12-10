@@ -20,44 +20,60 @@ export function PolicyLogsTab({
   const [domainsInput, setDomainsInput] = useState(policy.allowedDomains.join(', '));
   const [pathsInput, setPathsInput] = useState(policy.protectedPaths.join(', '));
   const [blockToolsInput, setBlockToolsInput] = useState(policy.blockTools.join(', '));
+  const [approvalToolsInput, setApprovalToolsInput] = useState(policy.approvalTools.join(', '));
   const [filter, setFilter] = useState<'ALL' | 'BLOCK' | 'REQUIRE_APPROVAL' | 'ALLOW'>('ALL');
   const [savedToast, setSavedToast] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft(policy);
     setDomainsInput(policy.allowedDomains.join(', '));
     setPathsInput(policy.protectedPaths.join(', '));
     setBlockToolsInput(policy.blockTools.join(', '));
+    setApprovalToolsInput(policy.approvalTools.join(', '));
   }, [policy]);
 
   async function handleSave() {
+    setSaveError(null);
+    if (draft.approvalThreshold >= draft.blockThreshold) {
+      setSaveError(
+        `Approval threshold (${draft.approvalThreshold}) must be lower than block threshold (${draft.blockThreshold}).`,
+      );
+      return;
+    }
+    const parseList = (raw: string) =>
+      raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
     const next: PolicyConfig = {
       ...draft,
-      allowedDomains: domainsInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      protectedPaths: pathsInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      blockTools: blockToolsInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
+      allowedDomains: parseList(domainsInput),
+      protectedPaths: parseList(pathsInput),
+      blockTools: parseList(blockToolsInput),
+      approvalTools: parseList(approvalToolsInput),
     };
-    await onSavePolicy(next);
-    setSavedToast(true);
-    setTimeout(() => setSavedToast(false), 1800);
+    try {
+      await onSavePolicy(next);
+      setSavedToast(true);
+      setTimeout(() => setSavedToast(false), 1800);
+    } catch (e) {
+      setSaveError((e as Error).message);
+    }
   }
 
   const visibleLogs = filter === 'ALL' ? logs : logs.filter((l) => l.decision === filter);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-      <div className="lg:col-span-5 card p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold m-0">Active firewall policy</h2>
+      <div className="lg:col-span-5 card p-4 space-y-3 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold m-0">Active firewall policy</h2>
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Scoped privately to your browser session
+            </div>
+          </div>
           <button type="button" className="btn-secondary text-xs py-1 px-2" onClick={onResetPolicy}>
             <RotateCcw size={13} />
             Reset defaults
@@ -73,7 +89,7 @@ export function PolicyLogsTab({
           >
             <option value="strict">Strict (lower thresholds, approve privileged tools)</option>
             <option value="balanced">Balanced (recommended default)</option>
-            <option value="audit">Audit only (log threats without blocking)</option>
+            <option value="audit">Audit only (flag "would block" without stopping calls)</option>
           </select>
         </label>
 
@@ -130,7 +146,7 @@ export function PolicyLogsTab({
         </label>
 
         <label className="block">
-          <span className="text-xs font-medium block mb-1">Always-blocked tools (comma-separated)</span>
+          <span className="text-xs font-medium block mb-1">Always-blocked tools (exact or server:*)</span>
           <input
             className="input-field font-mono-code text-xs"
             value={blockToolsInput}
@@ -138,45 +154,99 @@ export function PolicyLogsTab({
           />
         </label>
 
+        <label className="block">
+          <span className="text-xs font-medium block mb-1">Human-approval tools (exact or server:*)</span>
+          <input
+            className="input-field font-mono-code text-xs"
+            value={approvalToolsInput}
+            onChange={(e) => setApprovalToolsInput(e.target.value)}
+          />
+        </label>
+
+        {saveError && (
+          <div className="text-xs p-2.5 break-words" style={{ background: 'var(--danger-bg)', color: 'var(--danger)', borderRadius: 'var(--radius)' }}>
+            {saveError}
+          </div>
+        )}
+
         <button type="button" className="btn-primary w-full justify-center" onClick={handleSave}>
           <Save size={14} />
-          {savedToast ? 'Policy saved to SQLite' : 'Save policy'}
+          {savedToast ? 'Policy saved' : 'Save policy'}
         </button>
       </div>
 
-      <div className="lg:col-span-7 card p-4 space-y-3">
+      <div className="lg:col-span-7 card p-4 space-y-3 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold m-0">SQLite audit log ({visibleLogs.length})</h2>
-          <div className="flex items-center gap-1.5">
-            {(['ALL', 'BLOCK', 'REQUIRE_APPROVAL', 'ALLOW'] as const).map((f) => (
-              <button
-                key={f}
-                type="button"
-                onClick={() => setFilter(f)}
-                className="btn-secondary text-[11px] py-1 px-2 font-mono-code"
-                style={{
-                  borderColor: filter === f ? 'var(--accent)' : 'var(--border)',
-                  color: filter === f ? 'var(--accent)' : 'var(--text)',
-                }}
-              >
-                {f === 'REQUIRE_APPROVAL' ? 'APPROVAL' : f}
-              </button>
-            ))}
-            <button type="button" className="btn-secondary text-xs py-1 px-2" onClick={onClearLogs} title="Clear logs">
-              <Trash2 size={13} />
-            </button>
+          <div>
+            <h2 className="text-sm font-semibold m-0">Session audit log ({visibleLogs.length})</h2>
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Isolated to your session — other visitors&apos; tests never appear here
+            </div>
           </div>
+          <button
+            type="button"
+            className="btn-secondary text-xs py-1 px-2"
+            onClick={onClearLogs}
+            aria-label="Clear audit logs"
+          >
+            <Trash2 size={13} />
+            Clear logs
+          </button>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(['ALL', 'BLOCK', 'REQUIRE_APPROVAL', 'ALLOW'] as const).map((f) => (
+            <button
+              key={f}
+              type="button"
+              onClick={() => setFilter(f)}
+              className="btn-secondary text-[11px] py-1 px-2 font-mono-code"
+              style={{
+                borderColor: filter === f ? 'var(--accent)' : 'var(--border)',
+                color: filter === f ? 'var(--accent)' : 'var(--text)',
+              }}
+            >
+              {f === 'REQUIRE_APPROVAL' ? 'APPROVAL' : f}
+            </button>
+          ))}
+        </div>
+
+        {/* Mobile stacked cards (< sm) — zero horizontal overflow */}
+        <div className="sm:hidden space-y-2">
+          {visibleLogs.length === 0 ? (
+            <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              No evaluations logged yet. Run a red-team scenario or test a tool call in the Playground.
+            </div>
+          ) : (
+            visibleLogs.map((row) => (
+              <div key={row.id} className="p-2.5 card space-y-1.5 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <DecisionPill decision={row.decision} />
+                  <span className="font-mono-code text-xs" style={{ color: 'var(--text-muted)' }}>
+                    Risk {row.riskScore} · {row.latencyMs}ms
+                  </span>
+                </div>
+                <div className="font-mono-code text-xs font-medium truncate" title={row.toolName}>
+                  {row.toolName}
+                </div>
+                <div className="text-xs break-words" style={{ color: 'var(--text-muted)' }}>
+                  {row.summary}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* Desktop fixed-layout table (>= sm) — tool column bounded so long names never clip Summary/Risk/Latency */}
+        <div className="hidden sm:block overflow-x-auto">
+          <table className="w-full table-fixed text-left border-collapse text-xs">
             <thead>
               <tr style={{ borderBottom: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
-                <th className="py-2 px-2.5 font-medium">Decision</th>
-                <th className="py-2 px-2.5 font-medium">Tool</th>
-                <th className="py-2 px-2.5 font-medium">Summary</th>
-                <th className="py-2 px-2.5 font-medium text-right">Risk</th>
-                <th className="py-2 px-2.5 font-medium text-right">Latency</th>
+                <th className="py-2 px-2 font-medium w-[104px]">Decision</th>
+                <th className="py-2 px-2 font-medium w-[140px]">Tool</th>
+                <th className="py-2 px-2 font-medium">Summary</th>
+                <th className="py-2 px-2 font-medium text-right w-[52px]">Risk</th>
+                <th className="py-2 px-2 font-medium text-right w-[68px]">Latency</th>
               </tr>
             </thead>
             <tbody>
@@ -189,15 +259,17 @@ export function PolicyLogsTab({
               ) : (
                 visibleLogs.map((row) => (
                   <tr key={row.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                    <td className="py-2 px-2.5 whitespace-nowrap">
+                    <td className="py-2 px-2 whitespace-nowrap">
                       <DecisionPill decision={row.decision} />
                     </td>
-                    <td className="py-2 px-2.5 font-mono-code whitespace-nowrap">{row.toolName}</td>
-                    <td className="py-2 px-2.5 max-w-xs truncate" title={row.summary}>
+                    <td className="py-2 px-2 font-mono-code truncate" title={row.toolName}>
+                      {row.toolName}
+                    </td>
+                    <td className="py-2 px-2 truncate" title={row.summary}>
                       {row.summary}
                     </td>
-                    <td className="py-2 px-2.5 font-mono-code text-right">{row.riskScore}</td>
-                    <td className="py-2 px-2.5 font-mono-code text-right" style={{ color: 'var(--text-muted)' }}>
+                    <td className="py-2 px-2 font-mono-code text-right">{row.riskScore}</td>
+                    <td className="py-2 px-2 font-mono-code text-right" style={{ color: 'var(--text-muted)' }}>
                       {row.latencyMs}ms
                     </td>
                   </tr>

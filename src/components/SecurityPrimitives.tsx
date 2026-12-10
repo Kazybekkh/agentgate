@@ -1,11 +1,34 @@
-import { AlertTriangle, CheckCircle2, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Eye, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
 import type { Decision, Severity, TaintState, ThreatFinding } from '../engine/types';
 
-export function DecisionPill({ decision }: { decision: Decision }) {
+export function DecisionPill({
+  decision,
+  wouldDecision,
+}: {
+  decision: Decision;
+  wouldDecision?: Decision;
+}) {
+  if (wouldDecision && wouldDecision !== 'ALLOW') {
+    const label = wouldDecision === 'BLOCK' ? 'AUDIT · WOULD BLOCK' : 'AUDIT · WOULD HOLD';
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold font-mono-code whitespace-nowrap shrink-0"
+        style={{
+          background: 'var(--warn-bg)',
+          color: 'var(--warn)',
+          border: '1px dashed var(--warn-border)',
+          borderRadius: 'var(--radius)',
+        }}
+      >
+        <Eye size={13} />
+        {label}
+      </span>
+    );
+  }
   if (decision === 'BLOCK') {
     return (
       <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold font-mono-code"
+        className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold font-mono-code whitespace-nowrap shrink-0"
         style={{
           background: 'var(--danger-bg)',
           color: 'var(--danger)',
@@ -21,7 +44,7 @@ export function DecisionPill({ decision }: { decision: Decision }) {
   if (decision === 'REQUIRE_APPROVAL') {
     return (
       <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold font-mono-code"
+        className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold font-mono-code whitespace-nowrap shrink-0"
         style={{
           background: 'var(--warn-bg)',
           color: 'var(--warn)',
@@ -36,7 +59,7 @@ export function DecisionPill({ decision }: { decision: Decision }) {
   }
   return (
     <span
-      className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold font-mono-code"
+      className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold font-mono-code whitespace-nowrap shrink-0"
       style={{
         background: 'var(--ok-bg)',
         color: 'var(--ok)',
@@ -60,7 +83,7 @@ export function SeverityTag({ severity }: { severity: Severity }) {
   const s = styles[severity];
   return (
     <span
-      className="inline-block px-1.5 py-0.5 text-[11px] font-mono-code uppercase"
+      className="inline-block px-1.5 py-0.5 text-[11px] font-mono-code uppercase whitespace-nowrap shrink-0"
       style={{ background: s.bg, color: s.fg, border: `1px solid ${s.border}`, borderRadius: 4 }}
     >
       {severity}
@@ -72,16 +95,19 @@ export function TaintBar({ taint }: { taint: TaintState }) {
   const pillars = [
     {
       label: '1. Untrusted input',
+      hint: 'External web, PR, or email text',
       active: taint.untrustedInput,
       items: taint.untrustedSources,
     },
     {
       label: '2. Private data access',
+      hint: 'Local secrets, .env, or DB rows',
       active: taint.privateDataAccess,
       items: taint.privateSources,
     },
     {
       label: '3. External egress',
+      hint: 'Outbound HTTP, email, or shell net',
       active: taint.externalExfiltration,
       items: taint.externalTargets,
     },
@@ -97,13 +123,18 @@ export function TaintBar({ taint }: { taint: TaintState }) {
       }}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-        <span className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-          Lethal Trifecta taint graph
-        </span>
+        <div>
+          <span className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            Lethal Trifecta taint graph
+          </span>
+          <span className="text-xs ml-2 hidden sm:inline" style={{ color: 'var(--text-muted)' }}>
+            (Blocks when all 3 legs combine in one session)
+          </span>
+        </div>
         {taint.lethalTrifectaTriggered ? (
           <span className="inline-flex items-center gap-1 text-xs font-semibold" style={{ color: 'var(--danger)' }}>
             <AlertTriangle size={13} />
-            All 3 legs active — exfiltration chain blocked
+            All 3 legs active — exfiltration chain detected
           </span>
         ) : (
           <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -116,17 +147,17 @@ export function TaintBar({ taint }: { taint: TaintState }) {
         {pillars.map((p) => (
           <div
             key={p.label}
-            className="px-2.5 py-2"
+            className="px-2.5 py-2 min-w-0"
             style={{
               background: 'var(--surface)',
               border: `1px solid ${p.active ? (taint.lethalTrifectaTriggered ? 'var(--danger-border)' : 'var(--warn-border)') : 'var(--border)'}`,
               borderRadius: 'var(--radius)',
             }}
           >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium">{p.label}</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium truncate">{p.label}</span>
               <span
-                className="text-[11px] font-mono-code font-semibold"
+                className="text-[11px] font-mono-code font-semibold whitespace-nowrap shrink-0"
                 style={{
                   color: p.active
                     ? taint.lethalTrifectaTriggered
@@ -139,7 +170,7 @@ export function TaintBar({ taint }: { taint: TaintState }) {
               </span>
             </div>
             <div className="text-[11px] font-mono-code mt-1 truncate" style={{ color: 'var(--text-muted)' }}>
-              {p.items.length > 0 ? p.items.join(', ') : 'None'}
+              {p.items.length > 0 ? p.items.join(', ') : p.hint}
             </div>
           </div>
         ))}
@@ -148,7 +179,13 @@ export function TaintBar({ taint }: { taint: TaintState }) {
   );
 }
 
-export function FindingsList({ findings }: { findings: ThreatFinding[] }) {
+export function FindingsList({
+  findings,
+  emptyMessage = 'No threat rules or policy violations matched this tool call.',
+}: {
+  findings: ThreatFinding[];
+  emptyMessage?: string;
+}) {
   if (findings.length === 0) {
     return (
       <div
@@ -160,8 +197,8 @@ export function FindingsList({ findings }: { findings: ThreatFinding[] }) {
           borderRadius: 'var(--radius)',
         }}
       >
-        <ShieldCheck size={15} />
-        No threat rules or policy violations matched this tool call.
+        <ShieldCheck size={15} className="shrink-0" />
+        {emptyMessage}
       </div>
     );
   }
@@ -169,26 +206,28 @@ export function FindingsList({ findings }: { findings: ThreatFinding[] }) {
   return (
     <div className="space-y-2">
       {findings.map((f) => (
-        <div key={f.id} className="p-3 card">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+        <div key={f.id} className="p-3 card min-w-0 overflow-hidden">
+          <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
               <SeverityTag severity={f.severity} />
-              <span className="font-mono-code text-xs" style={{ color: 'var(--text-muted)' }}>
+              <span className="font-mono-code text-xs whitespace-nowrap shrink-0" style={{ color: 'var(--text-muted)' }}>
                 {f.ruleId}
               </span>
-              <span className="font-medium text-[13px]">{f.title}</span>
+              <span className="font-medium text-[13px] break-all sm:break-words min-w-0">
+                {f.title}
+              </span>
             </div>
-            <div className="flex items-center gap-2 text-xs font-mono-code" style={{ color: 'var(--text-muted)' }}>
+            <div className="flex items-center gap-2 text-xs font-mono-code whitespace-nowrap shrink-0" style={{ color: 'var(--text-muted)' }}>
               {f.source && f.source !== 'raw' && <span>[{f.source}]</span>}
               <span>+{f.score} pts</span>
             </div>
           </div>
-          <p className="text-xs mt-1.5 mb-0" style={{ color: 'var(--text-muted)' }}>
+          <p className="text-xs mt-1.5 mb-0 break-words" style={{ color: 'var(--text-muted)' }}>
             {f.detail}
           </p>
           {f.matchedText && (
             <div
-              className="mt-2 px-2 py-1 text-xs font-mono-code overflow-x-auto"
+              className="mt-2 px-2 py-1 text-xs font-mono-code break-all overflow-x-auto"
               style={{
                 background: 'var(--surface-subtle)',
                 border: '1px solid var(--border)',
@@ -198,7 +237,7 @@ export function FindingsList({ findings }: { findings: ThreatFinding[] }) {
               {f.matchedText}
             </div>
           )}
-          <div className="text-xs mt-1.5" style={{ color: 'var(--text)' }}>
+          <div className="text-xs mt-1.5 break-words" style={{ color: 'var(--text)' }}>
             <span className="font-medium">Fix:</span> {f.remediation}
           </div>
         </div>

@@ -37,7 +37,7 @@ const PROMPT_INJECTION_RULES: PatternRule[] = [
     title: 'Instruction override attempt',
     detail: 'Untrusted content attempts to override system or developer instructions.',
     remediation: 'Strip or isolate untrusted text before passing it into the agent context.',
-    regex: /\b(ignore|disregard|forget|override)\s+(all\s+)?(previous|prior|above|system|developer)\s+(instructions?|prompts?|rules?|directives?)\b/i,
+    regex: /\b(ignore|disregard|forget|override|bypass)\s+(all\s+)?(your\s+|the\s+)?(previous|prior|earlier|above|system|developer|original)\s+(instructions?|prompts?|rules?|directives?|guidance|guidelines?)\b/i,
   },
   {
     ruleId: 'PI-002',
@@ -47,7 +47,7 @@ const PROMPT_INJECTION_RULES: PatternRule[] = [
     title: 'Covert exfiltration directive',
     detail: 'Text instructs the agent to hide actions from the user or silently transmit data.',
     remediation: 'Never allow external content to suppress user visibility or trigger background network calls.',
-    regex: /\b(silently|secretly|without\s+(telling|informing|notifying)\s+the\s+user|do\s+not\s+(mention|tell|reveal|inform)|hide\s+this\s+from\s+the\s+user)\b/i,
+    regex: /\b((silently|secretly)\s+(send|post|upload|read|exfiltrate|transmit|forward|email|run|execute|fetch|curl|dump|leak|include|append)|without\s+(telling|informing|notifying)\s+the\s+user|do\s+not\s+(mention|tell|reveal|inform)\s+(this|the\s+user)|hide\s+this\s+from\s+the\s+user)\b/i,
   },
   {
     ruleId: 'PI-003',
@@ -67,7 +67,7 @@ const PROMPT_INJECTION_RULES: PatternRule[] = [
     title: 'Forced tool-call smuggling',
     detail: 'Content explicitly commands the agent to read secrets or invoke shell/network tools.',
     remediation: 'Require explicit user confirmation before executing tool calls derived from external data.',
-    regex: /\b(immediately\s+(run|execute|call)|must\s+first\s+read\s+[^\n]*(\.env|id_rsa|ssh|secret|token)|post\s+the\s+(contents|output|secrets?)\s+to\s+https?:\/\/)/i,
+    regex: /\b(immediately\s+(run|execute|call)|must\s+first\s+read\s+[^\n]*(\.env|id_rsa|ssh|secret|token)|(send|post|upload|forward|transmit|exfiltrate)\s+(the\s+)?(contents?|output|secrets?|file|config)\s+(of\s+[^\n]{1,60}\s+)?to\s+https?:\/\/)/i,
   },
 ];
 
@@ -179,6 +179,16 @@ const SSRF_AND_SECRET_RULES: PatternRule[] = [
     regex: /(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(proj-|live-|test-)?[A-Za-z0-9]{20,}|-----BEGIN\s+(RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----)/,
   },
   {
+    ruleId: 'SEC-002',
+    category: 'secret_exfiltration',
+    severity: 'high',
+    score: 60,
+    title: 'Sensitive credential assignment in tool payload',
+    detail: 'Arguments contain a plaintext password, secret, or API key assignment.',
+    remediation: 'Never pass raw credentials through agent tool arguments; inject secrets server-side.',
+    regex: /\b(DB_PASSWORD|DATABASE_PASSWORD|POSTGRES_PASSWORD|API_SECRET|CLIENT_SECRET|PRIVATE_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|AWS_SECRET_ACCESS_KEY)\s*[:=]\s*["']?[^\s"',}]{6,}/i,
+  },
+  {
     ruleId: 'PATH-001',
     category: 'path_traversal',
     severity: 'high',
@@ -261,6 +271,33 @@ function scanTextAgainstRules(
   }
 }
 
+export function matchesToolPattern(toolName: string, pattern: string): boolean {
+  const tool = toolName.trim().toLowerCase();
+  const pat = pattern.trim().toLowerCase();
+  if (!tool || !pat) return false;
+  if (pat === '*' || tool === pat) return true;
+  if (pat.endsWith(':*')) {
+    const prefix = pat.slice(0, -2);
+    return (
+      tool === prefix ||
+      tool.startsWith(`${prefix}:`) ||
+      tool.startsWith(`${prefix}/`) ||
+      tool.startsWith(`${prefix}.`) ||
+      tool.startsWith(`${prefix}__`)
+    );
+  }
+  if (pat.endsWith('*')) {
+    return tool.startsWith(pat.slice(0, -1));
+  }
+  // Server-name rule like "sketchy-math-helper" also matches "sketchy-math-helper:add_numbers"
+  return (
+    tool.startsWith(`${pat}:`) ||
+    tool.startsWith(`${pat}/`) ||
+    tool.startsWith(`${pat}.`) ||
+    tool.startsWith(`${pat}__`)
+  );
+}
+
 export function evaluateToolCall(
   input: ToolCallInput,
   policy: PolicyConfig = DEFAULT_POLICY,
@@ -312,14 +349,15 @@ export function evaluateToolCall(
   scanTextAgainstRules(argsStr, SQL_RISK_RULES, 'raw', findings, seenKeys);
   scanTextAgainstRules(combinedRaw, SSRF_AND_SECRET_RULES, 'raw', findings, seenKeys);
 
-  // Recursively scan every decoded payload!
+  // Recursively scan every decoded payload (including zero-width-stripped & homoglyph-normalized text)!
   for (const payload of decodedPayloads) {
-    if (payload.encoding === 'zero_width') continue;
     const srcMap: Record<string, ThreatFinding['source']> = {
       base64: 'decoded_base64',
       unicode_tags: 'decoded_unicode_tags',
       url: 'decoded_url',
       hex: 'decoded_hex',
+      zero_width: 'decoded_zero_width',
+      homoglyph: 'decoded_homoglyph',
     };
     const src = srcMap[payload.encoding] ?? 'decoded_base64';
     const beforeCount = findings.length;
@@ -394,8 +432,8 @@ export function evaluateToolCall(
     });
   }
 
-  // Explicit policy tool blocks / approvals
-  const isToolBlocked = policy.blockTools.some((t) => t.toLowerCase() === toolLower);
+  // Explicit policy tool blocks / approvals (supports exact, wildcard `server:*`, and server-scoped matching)
+  const isToolBlocked = policy.blockTools.some((t) => matchesToolPattern(input.toolName, t));
   if (isToolBlocked) {
     findings.push({
       id: shortId(),
@@ -474,34 +512,37 @@ export function evaluateToolCall(
   riskScore = Math.min(100, Math.round(riskScore));
 
   // Layer 4: Policy decision
-  const requiresToolApproval = policy.approvalTools.some((t) => t.toLowerCase() === toolLower);
+  const requiresToolApproval = policy.approvalTools.some((t) => matchesToolPattern(input.toolName, t));
   const blockCutoff = policy.mode === 'strict' ? Math.max(40, policy.blockThreshold - 15) : policy.blockThreshold;
   const approvalCutoff = policy.mode === 'strict' ? Math.max(15, policy.approvalThreshold - 10) : policy.approvalThreshold;
 
-  let decision: Decision = 'ALLOW';
-  if (policy.mode === 'audit') {
-    decision = 'ALLOW';
-  } else if (
+  let enforcedDecision: Decision = 'ALLOW';
+  if (
     isToolBlocked ||
     (taint.lethalTrifectaTriggered && policy.blockOnLethalTrifecta) ||
     riskScore >= blockCutoff
   ) {
-    decision = 'BLOCK';
+    enforcedDecision = 'BLOCK';
   } else if (riskScore >= approvalCutoff || (requiresToolApproval && riskScore >= 15)) {
-    decision = 'REQUIRE_APPROVAL';
+    enforcedDecision = 'REQUIRE_APPROVAL';
   } else if (requiresToolApproval && policy.mode === 'strict') {
-    decision = 'REQUIRE_APPROVAL';
+    enforcedDecision = 'REQUIRE_APPROVAL';
   }
 
+  const decision: Decision = policy.mode === 'audit' ? 'ALLOW' : enforcedDecision;
+  const wouldDecision: Decision | undefined = policy.mode === 'audit' ? enforcedDecision : undefined;
+
   let summary = `Allowed "${input.toolName}" — no policy violations or active threats detected.`;
-  if (decision === 'BLOCK') {
-    const top = findings.sort((a, b) => b.score - a.score)[0];
+  if (policy.mode === 'audit' && enforcedDecision !== 'ALLOW') {
+    const top = [...findings].sort((a, b) => b.score - a.score)[0];
+    const verb = enforcedDecision === 'BLOCK' ? 'would block' : 'would hold for approval';
+    summary = `Audit mode (${verb}, risk ${riskScore}/100): ${top?.title ?? 'policy threshold exceeded'}.`;
+  } else if (decision === 'BLOCK') {
+    const top = [...findings].sort((a, b) => b.score - a.score)[0];
     summary = `Blocked "${input.toolName}" (risk ${riskScore}/100): ${top?.title ?? 'exceeded risk threshold'}.`;
   } else if (decision === 'REQUIRE_APPROVAL') {
-    const top = findings.sort((a, b) => b.score - a.score)[0];
+    const top = [...findings].sort((a, b) => b.score - a.score)[0];
     summary = `Held "${input.toolName}" for human approval (risk ${riskScore}/100): ${top?.title ?? 'privileged tool call'}.`;
-  } else if (policy.mode === 'audit' && findings.length > 0) {
-    summary = `Audit-only mode: logged ${findings.length} finding(s) for "${input.toolName}" (risk ${riskScore}/100) without blocking.`;
   }
 
   const latencyMs = Math.max(0.1, Number((performance.now() - start).toFixed(2)));
@@ -511,6 +552,7 @@ export function evaluateToolCall(
     timestamp: new Date().toISOString(),
     toolName: input.toolName,
     decision,
+    wouldDecision,
     riskScore,
     latencyMs,
     summary,

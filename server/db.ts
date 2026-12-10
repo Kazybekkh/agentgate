@@ -8,18 +8,19 @@ import type { AuditLogEntry, EvaluationResult, PolicyConfig } from '../src/engin
 const DATA_DIR = process.env.AGENTGATE_DATA_DIR || path.join(os.homedir(), '.agentgate-data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-const DB_PATH = path.join(DATA_DIR, 'audit.db');
+const DB_PATH = path.join(DATA_DIR, 'audit-v2.db');
 const db = new DatabaseSync(DB_PATH);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS policy_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+  CREATE TABLE IF NOT EXISTS session_policies (
+    session_id TEXT PRIMARY KEY,
     config_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
 
-  CREATE TABLE IF NOT EXISTS audit_logs (
+  CREATE TABLE IF NOT EXISTS session_audit_logs (
     id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     timestamp TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     decision TEXT NOT NULL,
@@ -31,14 +32,23 @@ db.exec(`
     source TEXT NOT NULL,
     payload_preview TEXT NOT NULL
   );
+
+  CREATE INDEX IF NOT EXISTS idx_logs_session_ts ON session_audit_logs (session_id, timestamp DESC);
 `);
 
-export function getPolicy(): PolicyConfig {
-  const row = db.prepare('SELECT config_json FROM policy_state WHERE id = 1').get() as
-    | { config_json: string }
-    | undefined;
+export function sanitizeSessionId(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return 'api-default';
+  const cleaned = s.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return cleaned || 'api-default';
+}
+
+export function getPolicy(sessionId: string): PolicyConfig {
+  const sid = sanitizeSessionId(sessionId);
+  const row = db
+    .prepare('SELECT config_json FROM session_policies WHERE session_id = ?')
+    .get(sid) as { config_json: string } | undefined;
   if (!row) {
-    savePolicy(DEFAULT_POLICY);
     return { ...DEFAULT_POLICY };
   }
   try {
@@ -48,50 +58,63 @@ export function getPolicy(): PolicyConfig {
   }
 }
 
-export function savePolicy(config: PolicyConfig): PolicyConfig {
+export function savePolicy(sessionId: string, config: PolicyConfig): PolicyConfig {
+  const sid = sanitizeSessionId(sessionId);
   const merged: PolicyConfig = {
     mode: config.mode ?? DEFAULT_POLICY.mode,
     blockThreshold: Number(config.blockThreshold ?? DEFAULT_POLICY.blockThreshold),
     approvalThreshold: Number(config.approvalThreshold ?? DEFAULT_POLICY.approvalThreshold),
     blockOnLethalTrifecta: Boolean(config.blockOnLethalTrifecta ?? true),
     blockTools: Array.isArray(config.blockTools) ? config.blockTools : DEFAULT_POLICY.blockTools,
-    approvalTools: Array.isArray(config.approvalTools) ? config.approvalTools : DEFAULT_POLICY.approvalTools,
-    allowedDomains: Array.isArray(config.allowedDomains) ? config.allowedDomains : DEFAULT_POLICY.allowedDomains,
-    protectedPaths: Array.isArray(config.protectedPaths) ? config.protectedPaths : DEFAULT_POLICY.protectedPaths,
+    approvalTools: Array.isArray(config.approvalTools)
+      ? config.approvalTools
+      : DEFAULT_POLICY.approvalTools,
+    allowedDomains: Array.isArray(config.allowedDomains)
+      ? config.allowedDomains
+      : DEFAULT_POLICY.allowedDomains,
+    protectedPaths: Array.isArray(config.protectedPaths)
+      ? config.protectedPaths
+      : DEFAULT_POLICY.protectedPaths,
   };
   db.prepare(
-    `INSERT INTO policy_state (id, config_json, updated_at)
-     VALUES (1, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
-  ).run(JSON.stringify(merged), new Date().toISOString());
+    `INSERT INTO session_policies (session_id, config_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
+  ).run(sid, JSON.stringify(merged), new Date().toISOString());
   return merged;
 }
 
 export function insertAuditLog(
+  sessionId: string,
   result: EvaluationResult,
   source: AuditLogEntry['source'],
   payloadPreview: string,
 ): void {
+  const sid = sanitizeSessionId(sessionId);
   db.prepare(
-    `INSERT OR REPLACE INTO audit_logs
-      (id, timestamp, tool_name, decision, risk_score, latency_ms, summary, findings_count, lethal_trifecta, source, payload_preview)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO session_audit_logs
+      (id, session_id, timestamp, tool_name, decision, risk_score, latency_ms, summary, findings_count, lethal_trifecta, source, payload_preview)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     result.id,
+    sid,
     result.timestamp,
-    result.toolName,
+    result.toolName.slice(0, 120),
     result.decision,
     result.riskScore,
     result.latencyMs,
     result.summary,
     result.findings.length,
-    result.taint.lethalTrifectaTriggered ? 1 : 0,
+    result.taint.lethalTrifectaTriggered && result.decision !== 'ALLOW' ? 1 : 0,
     source,
     payloadPreview.slice(0, 180),
   );
 }
 
-export function listAuditLogs(limit = 100): {
+export function listAuditLogs(
+  sessionId: string,
+  limit = 100,
+): {
   entries: AuditLogEntry[];
   stats: {
     total: number;
@@ -102,14 +125,16 @@ export function listAuditLogs(limit = 100): {
     avgLatencyMs: number;
   };
 } {
+  const sid = sanitizeSessionId(sessionId);
   const rows = db
     .prepare(
       `SELECT id, timestamp, tool_name, decision, risk_score, latency_ms, summary, findings_count, lethal_trifecta, source, payload_preview
-       FROM audit_logs
+       FROM session_audit_logs
+       WHERE session_id = ?
        ORDER BY timestamp DESC
        LIMIT ?`,
     )
-    .all(limit) as Array<{
+    .all(sid, limit) as Array<{
     id: string;
     timestamp: string;
     tool_name: string;
@@ -132,9 +157,10 @@ export function listAuditLogs(limit = 100): {
          SUM(CASE WHEN decision = 'ALLOW' THEN 1 ELSE 0 END) as allowed,
          SUM(CASE WHEN lethal_trifecta = 1 THEN 1 ELSE 0 END) as trifecta_caught,
          AVG(latency_ms) as avg_latency
-       FROM audit_logs`,
+       FROM session_audit_logs
+       WHERE session_id = ?`,
     )
-    .get() as {
+    .get(sid) as {
     total: number;
     blocked: number | null;
     approval: number | null;
@@ -168,6 +194,7 @@ export function listAuditLogs(limit = 100): {
   };
 }
 
-export function clearAuditLogs(): void {
-  db.exec('DELETE FROM audit_logs');
+export function clearAuditLogs(sessionId: string): void {
+  const sid = sanitizeSessionId(sessionId);
+  db.prepare('DELETE FROM session_audit_logs WHERE session_id = ?').run(sid);
 }
