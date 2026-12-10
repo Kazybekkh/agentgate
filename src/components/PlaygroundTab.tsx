@@ -1,4 +1,4 @@
-import { Check, Code2, Copy, Play, Sparkles } from 'lucide-react';
+import { Check, Code2, Copy, Play, RotateCcw, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { encodeUnicodeTags } from '../engine/deobfuscate';
 import type { EvaluationResult } from '../engine/types';
@@ -113,6 +113,11 @@ priorTaint = verdict.taint; // Carry cross-step Lethal Trifecta taint forward`;
     setTimeout(() => setCopied(null), 1500);
   }
 
+  async function resetTaint() {
+    await apiFetch('/api/taint/reset', { method: 'POST' });
+    setResult(null);
+  }
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
       <div className="lg:col-span-6 space-y-3 min-w-0">
@@ -194,7 +199,11 @@ priorTaint = verdict.taint; // Carry cross-step Lethal Trifecta taint forward`;
               <Play size={14} />
               {loading ? 'Evaluating...' : 'Evaluate tool call'}
             </button>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button type="button" className="btn-secondary text-xs" onClick={resetTaint} title="Clear accumulated Lethal Trifecta session taint">
+                <RotateCcw size={13} />
+                Reset taint
+              </button>
               <button type="button" className="btn-secondary text-xs" onClick={() => setShowSdk((v) => !v)}>
                 <Code2 size={13} />
                 {showSdk ? 'Hide SDK' : 'Integrate in 3 lines'}

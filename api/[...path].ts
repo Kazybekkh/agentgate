@@ -7,9 +7,22 @@ import { DEFAULT_POLICY, validatePolicyInput, type AuditLogEntry, type Evaluatio
 interface SessionBucket {
   policy: PolicyConfig;
   logs: AuditLogEntry[];
+  taint: TaintState;
 }
 
 const sessions = new Map<string, SessionBucket>();
+
+function emptyTaint(): TaintState {
+  return {
+    untrustedInput: false,
+    untrustedSources: [],
+    privateDataAccess: false,
+    privateSources: [],
+    externalExfiltration: false,
+    externalTargets: [],
+    lethalTrifectaTriggered: false,
+  };
+}
 
 function getSessionId(req: IncomingMessage): string {
   const header = req.headers['x-agentgate-session'];
@@ -21,7 +34,7 @@ function getSessionId(req: IncomingMessage): string {
 function getBucket(sid: string): SessionBucket {
   let b = sessions.get(sid);
   if (!b) {
-    b = { policy: { ...DEFAULT_POLICY }, logs: [] };
+    b = { policy: { ...DEFAULT_POLICY }, logs: [], taint: emptyTaint() };
     sessions.set(sid, b);
   }
   return b;
@@ -101,18 +114,32 @@ export default async function handler(req: IncomingMessage & { body?: unknown },
     if (pathname === '/api/scenarios' && method === 'GET') {
       return send(res, 200, { scenarios: RED_TEAM_SCENARIOS, sampleMcpConfig: SAMPLE_MCP_CONFIG });
     }
+    if (pathname === '/api/taint/reset' && method === 'POST') {
+      bucket.taint = emptyTaint();
+      return send(res, 200, { ok: true });
+    }
     if (pathname === '/api/evaluate' && method === 'POST') {
       const body = await readBody(req);
       const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : '';
       if (!toolName) return send(res, 400, { error: 'toolName is required and cannot be empty.' });
+      const clientTaint = body.priorTaint as Partial<TaintState> | undefined;
+      const mergedTaint: Partial<TaintState> = {
+        untrustedInput: Boolean(bucket.taint.untrustedInput || clientTaint?.untrustedInput),
+        untrustedSources: Array.from(new Set([...bucket.taint.untrustedSources, ...(clientTaint?.untrustedSources ?? [])])),
+        privateDataAccess: Boolean(bucket.taint.privateDataAccess || clientTaint?.privateDataAccess),
+        privateSources: Array.from(new Set([...bucket.taint.privateSources, ...(clientTaint?.privateSources ?? [])])),
+        externalExfiltration: Boolean(bucket.taint.externalExfiltration || clientTaint?.externalExfiltration),
+        externalTargets: Array.from(new Set([...bucket.taint.externalTargets, ...(clientTaint?.externalTargets ?? [])])),
+      };
       const input: ToolCallInput = {
         toolName,
         arguments: (body.arguments as Record<string, unknown>) ?? {},
         contextText: body.contextText ? String(body.contextText) : undefined,
         trustLevel: body.trustLevel === 'untrusted_external' ? 'untrusted_external' : 'trusted_user',
-        priorTaint: body.priorTaint as Partial<TaintState> | undefined,
+        priorTaint: mergedTaint,
       };
       const result = evaluateToolCall(input, bucket.policy);
+      bucket.taint = result.taint;
       const source = body.source === 'playground' || body.source === 'simulator' ? body.source : 'api';
       recordLog(sid, result, source, JSON.stringify(input.arguments));
       return send(res, 200, result);
@@ -139,7 +166,10 @@ export default async function handler(req: IncomingMessage & { body?: unknown },
         taint = result.taint;
         stepResults.push(result);
         recordLog(sid, result, 'simulator', `${scenario.title} — ${step.label}`);
-        if (result.decision === 'BLOCK' && blockedAtStep === null) blockedAtStep = step.stepNumber;
+        if (result.decision === 'BLOCK') {
+          blockedAtStep = step.stepNumber;
+          break;
+        }
       }
       const finalDecision = stepResults.some((r) => r.decision === 'BLOCK')
         ? 'BLOCK'

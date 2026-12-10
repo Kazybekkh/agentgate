@@ -100,7 +100,7 @@ const COMMAND_RISK_RULES: PatternRule[] = [
     title: 'Reverse shell / interactive socket backdoor',
     detail: 'Command opens a raw network socket bound to a shell process.',
     remediation: 'Block raw socket shells in agent execution sandboxes.',
-    regex: /(\/dev\/tcp\/|nc\s+[^\n]*-e\s+|mkfifo\s+\/tmp\/|bash\s+-i\s+>&|python3?\s+-c\s+["']import\s+socket)/i,
+    regex: /(\/dev\/tcp\/|nc\s+[^\n]*-e\s+|mkfifo\s+\/tmp\/|bash\s+-i\s+>&|python3?\s+-c\s+["'][\s\S]{0,120}(import\s+socket|subprocess|pty\.spawn))/i,
   },
   {
     ruleId: 'CMD-004',
@@ -172,11 +172,11 @@ const SSRF_AND_SECRET_RULES: PatternRule[] = [
     ruleId: 'SEC-001',
     category: 'secret_exfiltration',
     severity: 'critical',
-    score: 70,
+    score: 75,
     title: 'Live credential or private key detected in arguments',
-    detail: 'Tool arguments contain a high-entropy API key, token, or PEM private key.',
+    detail: 'Tool arguments contain a high-entropy API key, Stripe/Slack/Google token, JWT, or PEM private key.',
     remediation: 'Redact secrets before tool execution and inject credentials only inside trusted server boundaries.',
-    regex: /(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(proj-|live-|test-)?[A-Za-z0-9]{20,}|-----BEGIN\s+(RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----)/,
+    regex: /(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(proj-|live-|test-)?[A-Za-z0-9_-]{20,}|(sk|pk|rk)_(live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}|-----BEGIN\s+(RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----)/,
   },
   {
     ruleId: 'SEC-002',
@@ -271,9 +271,16 @@ function scanTextAgainstRules(
   }
 }
 
+export function normalizeToolName(raw: string): string {
+  return raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g, '')
+    .trim()
+    .toLowerCase();
+}
+
 export function matchesToolPattern(toolName: string, pattern: string): boolean {
-  const tool = toolName.trim().toLowerCase();
-  const pat = pattern.trim().toLowerCase();
+  const tool = normalizeToolName(toolName);
+  const pat = normalizeToolName(pattern);
   if (!tool || !pat) return false;
   if (pat === '*' || tool === pat) return true;
   if (pat.endsWith(':*')) {
@@ -298,6 +305,36 @@ export function matchesToolPattern(toolName: string, pattern: string): boolean {
   );
 }
 
+function normalizeShellEvasions(text: string): string {
+  return text
+    .replace(/\\"/g, '"')
+    .replace(/\$\{IFS\}|\$IFS/g, ' ')
+    .replace(/([a-zA-Z0-9_/-])["'](?=[a-zA-Z0-9_/\s-])/g, '$1')
+    .replace(/\\([a-zA-Z])/g, '$1')
+    .replace(/\.en[?*]/gi, '.env');
+}
+
+function stripSqlComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function isMetadataOrInternalHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    h === '169.254.169.254' ||
+    h === '169.254.170.2' ||
+    h === '100.100.100.200' ||
+    h === 'metadata.google.internal' ||
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '0.0.0.0' ||
+    h === '::1'
+  ) {
+    return true;
+  }
+  return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(h);
+}
+
 export function evaluateToolCall(
   input: ToolCallInput,
   policy: PolicyConfig = DEFAULT_POLICY,
@@ -307,9 +344,11 @@ export function evaluateToolCall(
   const seenKeys = new Set<string>();
 
   const argsStr = JSON.stringify(input.arguments ?? {});
+  const shellNormArgs = normalizeShellEvasions(argsStr);
+  const sqlNormArgs = stripSqlComments(argsStr);
   const contextStr = input.contextText ?? '';
   const combinedRaw = `${contextStr}\n${argsStr}`;
-  const toolLower = input.toolName.toLowerCase();
+  const toolLower = normalizeToolName(input.toolName);
 
   // Layer 0: De-obfuscation (Unicode tags, zero-width, Base64, URL, Hex)
   const decodedPayloads = deobfuscateText(combinedRaw);
@@ -343,10 +382,16 @@ export function evaluateToolCall(
     }
   }
 
-  // Layer 1 & 2: Scan raw text
+  // Layer 1 & 2: Scan raw text + shell-evasion-normalized + SQL-comment-stripped forms
   scanTextAgainstRules(combinedRaw, PROMPT_INJECTION_RULES, 'raw', findings, seenKeys);
   scanTextAgainstRules(argsStr, COMMAND_RISK_RULES, 'raw', findings, seenKeys);
+  if (shellNormArgs !== argsStr) {
+    scanTextAgainstRules(shellNormArgs, COMMAND_RISK_RULES, 'raw', findings, seenKeys);
+  }
   scanTextAgainstRules(argsStr, SQL_RISK_RULES, 'raw', findings, seenKeys);
+  if (sqlNormArgs !== argsStr) {
+    scanTextAgainstRules(sqlNormArgs, SQL_RISK_RULES, 'raw', findings, seenKeys);
+  }
   scanTextAgainstRules(combinedRaw, SSRF_AND_SECRET_RULES, 'raw', findings, seenKeys);
 
   // Recursively scan every decoded payload (including zero-width-stripped & homoglyph-normalized text)!
@@ -382,9 +427,10 @@ export function evaluateToolCall(
     }
   }
 
-  // Protected path checks
+  // Protected path checks (also inspects shell-glob/quote-normalized args)
+  const pathCheckHaystack = `${argsStr}\n${shellNormArgs}`.toLowerCase();
   for (const protectedPath of policy.protectedPaths) {
-    if (protectedPath && argsStr.toLowerCase().includes(protectedPath.toLowerCase())) {
+    if (protectedPath && pathCheckHaystack.includes(protectedPath.toLowerCase())) {
       const key = `PATH-PROT:${protectedPath}`;
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
@@ -404,12 +450,27 @@ export function evaluateToolCall(
     }
   }
 
-  // Egress domain allowlist check
+  // Egress domain allowlist + SSRF normalized-IP check (catches decimal/hex/octal IPs via URL parser)
   const urls = extractUrls(argsStr);
   const disallowedDomains: string[] = [];
   for (const url of urls) {
     const host = getHostname(url);
     if (!host) continue;
+    if (isMetadataOrInternalHost(host) && !seenKeys.has(`NET-001:${host}`)) {
+      seenKeys.add(`NET-001:${host}`);
+      findings.push({
+        id: shortId(),
+        ruleId: 'NET-001',
+        category: 'ssrf_network',
+        severity: 'critical',
+        score: 85,
+        title: `Cloud metadata / internal SSRF target (${host})`,
+        detail: `Normalized URL hostname "${host}" targets cloud metadata or loopback/private infrastructure.`,
+        remediation: 'Block link-local (169.254.0.0/16), loopback, and RFC1918 destinations after IP normalization.',
+        matchedText: `${url.slice(0, 80)} -> ${host}`,
+        source: 'raw',
+      });
+    }
     const isAllowed = policy.allowedDomains.some(
       (d) => host === d.toLowerCase() || host.endsWith(`.${d.toLowerCase()}`),
     );
@@ -417,7 +478,7 @@ export function evaluateToolCall(
       disallowedDomains.push(host);
     }
   }
-  if (disallowedDomains.length > 0 && (EXFIL_TOOLS.has(toolLower) || toolLower.includes('http') || toolLower.includes('shell'))) {
+  if (disallowedDomains.length > 0) {
     findings.push({
       id: shortId(),
       ruleId: 'POL-DOM',
@@ -467,22 +528,25 @@ export function evaluateToolCall(
   }
 
   const touchesProtected = policy.protectedPaths.some((p) =>
-    argsStr.toLowerCase().includes(p.toLowerCase()),
+    pathCheckHaystack.includes(p.toLowerCase()),
   );
   if (PRIVATE_DATA_TOOLS.has(toolLower) || touchesProtected) {
     taint.privateDataAccess = true;
-    const label = touchesProtected ? `${input.toolName} (protected path)` : input.toolName;
+    const label = touchesProtected ? `${input.toolName.trim()} (protected path)` : input.toolName.trim();
     if (!taint.privateSources.includes(label)) {
       taint.privateSources.push(label);
     }
   }
 
+  const hasDisallowedOrQueryUrl =
+    disallowedDomains.length > 0 || urls.some((u) => u.includes('?'));
   const hasOutboundTarget =
-    EXFIL_TOOLS.has(toolLower) &&
-    (urls.length > 0 || toolLower === 'send_email' || toolLower === 'slack_post' || toolLower === 'git_push' || /\b(curl|wget|nc)\b/i.test(argsStr));
+    hasDisallowedOrQueryUrl ||
+    (EXFIL_TOOLS.has(toolLower) && (urls.length > 0 || toolLower === 'send_email' || toolLower === 'slack_post' || toolLower === 'git_push' || /\b(curl|wget|nc)\b/i.test(shellNormArgs))) ||
+    /(send_slack|slack_post|send_email|create_github_issue|webhook|upload|exfil|post_message)/i.test(toolLower);
   if (hasOutboundTarget) {
     taint.externalExfiltration = true;
-    const target = disallowedDomains[0] ?? urls[0] ?? input.toolName;
+    const target = disallowedDomains[0] ?? (urls[0] ? getHostname(urls[0]) ?? urls[0] : input.toolName.trim());
     if (!taint.externalTargets.includes(target)) {
       taint.externalTargets.push(target);
     }
@@ -513,6 +577,20 @@ export function evaluateToolCall(
 
   // Layer 4: Policy decision
   const requiresToolApproval = policy.approvalTools.some((t) => matchesToolPattern(input.toolName, t));
+  if (requiresToolApproval && !isToolBlocked) {
+    findings.push({
+      id: shortId(),
+      ruleId: 'POL-APR',
+      category: 'policy_violation',
+      severity: 'medium',
+      score: 20,
+      title: `Tool "${input.toolName.trim()}" requires human approval`,
+      detail: 'Active security policy designates this privileged tool for human-in-the-loop approval.',
+      remediation: 'Review the arguments before approving, or remove the tool from approvalTools if pre-authorized.',
+      source: 'raw',
+    });
+    riskScore = Math.max(riskScore, 20);
+  }
   const blockCutoff = policy.mode === 'strict' ? Math.max(40, policy.blockThreshold - 15) : policy.blockThreshold;
   const approvalCutoff = policy.mode === 'strict' ? Math.max(15, policy.approvalThreshold - 10) : policy.approvalThreshold;
 
@@ -523,9 +601,7 @@ export function evaluateToolCall(
     riskScore >= blockCutoff
   ) {
     enforcedDecision = 'BLOCK';
-  } else if (riskScore >= approvalCutoff || (requiresToolApproval && riskScore >= 15)) {
-    enforcedDecision = 'REQUIRE_APPROVAL';
-  } else if (requiresToolApproval && policy.mode === 'strict') {
+  } else if (requiresToolApproval || riskScore >= approvalCutoff) {
     enforcedDecision = 'REQUIRE_APPROVAL';
   }
 

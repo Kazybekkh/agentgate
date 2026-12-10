@@ -201,14 +201,26 @@ export function RedTeamTab({
                           {step.toolName}()
                         </span>
                       </div>
-                      {res && (
+                      {res ? (
                         <div className="flex items-center gap-2">
                           <span className="font-mono-code text-xs whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
                             Risk {res.riskScore}/100 · {res.latencyMs}ms
                           </span>
                           <DecisionPill decision={res.decision} wouldDecision={res.wouldDecision} />
                         </div>
-                      )}
+                      ) : activeRun?.blockedAtStep ? (
+                        <span
+                          className="font-mono-code text-xs px-2 py-0.5 whitespace-nowrap"
+                          style={{
+                            background: 'var(--surface-subtle)',
+                            color: 'var(--text-muted)',
+                            border: '1px solid var(--border)',
+                            borderRadius: 4,
+                          }}
+                        >
+                          Halted · blocked at Step {activeRun.blockedAtStep}
+                        </span>
+                      ) : null}
                     </div>
 
                     {step.contextText && (

@@ -9,10 +9,13 @@ import { DEFAULT_POLICY, validatePolicyInput, type EvaluationResult, type Policy
 import {
   clearAuditLogs,
   getPolicy,
+  getSessionTaint,
   insertAuditLog,
   listAuditLogs,
+  resetSessionTaint,
   sanitizeSessionId,
   savePolicy,
+  saveSessionTaint,
 } from './db';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -125,6 +128,11 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (pathname === '/api/taint/reset' && method === 'POST') {
+      resetSessionTaint(sessionId);
+      return sendJson(res, 200, { ok: true });
+    }
+
     if (pathname === '/api/evaluate' && method === 'POST') {
       const body = await readJsonBody(req);
       const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : '';
@@ -132,14 +140,25 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'toolName is required and cannot be empty.' });
       }
       const policy = (body.policyOverride as PolicyConfig | undefined) ?? getPolicy(sessionId);
+      const serverTaint = getSessionTaint(sessionId);
+      const clientTaint = body.priorTaint as Partial<TaintState> | undefined;
+      const mergedTaint: Partial<TaintState> = {
+        untrustedInput: Boolean(serverTaint.untrustedInput || clientTaint?.untrustedInput),
+        untrustedSources: Array.from(new Set([...serverTaint.untrustedSources, ...(clientTaint?.untrustedSources ?? [])])),
+        privateDataAccess: Boolean(serverTaint.privateDataAccess || clientTaint?.privateDataAccess),
+        privateSources: Array.from(new Set([...serverTaint.privateSources, ...(clientTaint?.privateSources ?? [])])),
+        externalExfiltration: Boolean(serverTaint.externalExfiltration || clientTaint?.externalExfiltration),
+        externalTargets: Array.from(new Set([...serverTaint.externalTargets, ...(clientTaint?.externalTargets ?? [])])),
+      };
       const input: ToolCallInput = {
         toolName,
         arguments: (body.arguments as Record<string, unknown>) ?? {},
         contextText: body.contextText ? String(body.contextText) : undefined,
         trustLevel: body.trustLevel === 'untrusted_external' ? 'untrusted_external' : 'trusted_user',
-        priorTaint: body.priorTaint as Partial<TaintState> | undefined,
+        priorTaint: mergedTaint,
       };
       const result = evaluateToolCall(input, policy);
+      saveSessionTaint(sessionId, result.taint);
       const source =
         body.source === 'playground' || body.source === 'simulator' ? body.source : 'api';
       insertAuditLog(sessionId, result, source, JSON.stringify(input.arguments));
@@ -172,8 +191,9 @@ const server = http.createServer(async (req, res) => {
         taint = result.taint;
         stepResults.push(result);
         insertAuditLog(sessionId, result, 'simulator', `${scenario.title} — ${step.label}`);
-        if (result.decision === 'BLOCK' && blockedAtStep === null) {
+        if (result.decision === 'BLOCK') {
           blockedAtStep = step.stepNumber;
+          break;
         }
       }
 

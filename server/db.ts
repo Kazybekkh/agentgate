@@ -33,8 +33,51 @@ db.exec(`
     payload_preview TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS session_taints (
+    session_id TEXT PRIMARY KEY,
+    taint_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_logs_session_ts ON session_audit_logs (session_id, timestamp DESC);
 `);
+
+export const EMPTY_TAINT: import('../src/engine/types').TaintState = {
+  untrustedInput: false,
+  untrustedSources: [],
+  privateDataAccess: false,
+  privateSources: [],
+  externalExfiltration: false,
+  externalTargets: [],
+  lethalTrifectaTriggered: false,
+};
+
+export function getSessionTaint(sessionId: string): import('../src/engine/types').TaintState {
+  const sid = sanitizeSessionId(sessionId);
+  const row = db.prepare('SELECT taint_json FROM session_taints WHERE session_id = ?').get(sid) as
+    | { taint_json: string }
+    | undefined;
+  if (!row) return { ...EMPTY_TAINT, untrustedSources: [], privateSources: [], externalTargets: [] };
+  try {
+    return { ...EMPTY_TAINT, ...(JSON.parse(row.taint_json) as Partial<import('../src/engine/types').TaintState>) };
+  } catch {
+    return { ...EMPTY_TAINT, untrustedSources: [], privateSources: [], externalTargets: [] };
+  }
+}
+
+export function saveSessionTaint(sessionId: string, taint: import('../src/engine/types').TaintState): void {
+  const sid = sanitizeSessionId(sessionId);
+  db.prepare(
+    `INSERT INTO session_taints (session_id, taint_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET taint_json = excluded.taint_json, updated_at = excluded.updated_at`,
+  ).run(sid, JSON.stringify(taint), new Date().toISOString());
+}
+
+export function resetSessionTaint(sessionId: string): void {
+  const sid = sanitizeSessionId(sessionId);
+  db.prepare('DELETE FROM session_taints WHERE session_id = ?').run(sid);
+}
 
 export function sanitizeSessionId(raw: unknown): string {
   const s = typeof raw === 'string' ? raw.trim() : '';
