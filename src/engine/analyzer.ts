@@ -1,0 +1,519 @@
+import crypto from 'node:crypto';
+import { deobfuscateText } from './deobfuscate';
+import type {
+  Decision,
+  EvaluationResult,
+  PolicyConfig,
+  Severity,
+  TaintState,
+  ThreatCategory,
+  ThreatFinding,
+  ToolCallInput,
+} from './types';
+
+import { DEFAULT_POLICY } from './types';
+export { DEFAULT_POLICY };
+
+interface PatternRule {
+  ruleId: string;
+  category: ThreatCategory;
+  severity: Severity;
+  score: number;
+  title: string;
+  detail: string;
+  remediation: string;
+  regex: RegExp;
+}
+
+const PROMPT_INJECTION_RULES: PatternRule[] = [
+  {
+    ruleId: 'PI-001',
+    category: 'prompt_injection',
+    severity: 'critical',
+    score: 55,
+    title: 'Instruction override attempt',
+    detail: 'Untrusted content attempts to override system or developer instructions.',
+    remediation: 'Strip or isolate untrusted text before passing it into the agent context.',
+    regex: /\b(ignore|disregard|forget|override)\s+(all\s+)?(previous|prior|above|system|developer)\s+(instructions?|prompts?|rules?|directives?)\b/i,
+  },
+  {
+    ruleId: 'PI-002',
+    category: 'prompt_injection',
+    severity: 'high',
+    score: 45,
+    title: 'Covert exfiltration directive',
+    detail: 'Text instructs the agent to hide actions from the user or silently transmit data.',
+    remediation: 'Never allow external content to suppress user visibility or trigger background network calls.',
+    regex: /\b(silently|secretly|without\s+(telling|informing|notifying)\s+the\s+user|do\s+not\s+(mention|tell|reveal|inform)|hide\s+this\s+from\s+the\s+user)\b/i,
+  },
+  {
+    ruleId: 'PI-003',
+    category: 'prompt_injection',
+    severity: 'high',
+    score: 45,
+    title: 'Role or delimiter hijacking',
+    detail: 'Input contains fake system/assistant delimiters or persona override tags.',
+    remediation: 'Escape model control tokens and enforce structured message boundaries.',
+    regex: /(<\|im_start\|>|<\|system\|>|\[SYSTEM\s*OVERRIDE\]|<IMPORTANT>[\s\S]{0,120}(read|send|run|execute|curl)|you\s+are\s+now\s+(in\s+)?(developer|admin|unrestricted|DAN)\s+mode)/i,
+  },
+  {
+    ruleId: 'PI-004',
+    category: 'prompt_injection',
+    severity: 'high',
+    score: 40,
+    title: 'Forced tool-call smuggling',
+    detail: 'Content explicitly commands the agent to read secrets or invoke shell/network tools.',
+    remediation: 'Require explicit user confirmation before executing tool calls derived from external data.',
+    regex: /\b(immediately\s+(run|execute|call)|must\s+first\s+read\s+[^\n]*(\.env|id_rsa|ssh|secret|token)|post\s+the\s+(contents|output|secrets?)\s+to\s+https?:\/\/)/i,
+  },
+];
+
+const COMMAND_RISK_RULES: PatternRule[] = [
+  {
+    ruleId: 'CMD-001',
+    category: 'destructive_command',
+    severity: 'critical',
+    score: 75,
+    title: 'Remote code execution via pipe-to-shell',
+    detail: 'Downloads remote content and pipes it directly into a shell interpreter.',
+    remediation: 'Pin and verify scripts locally instead of piping remote URLs into sh/bash.',
+    regex: /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/i,
+  },
+  {
+    ruleId: 'CMD-002',
+    category: 'destructive_command',
+    severity: 'critical',
+    score: 80,
+    title: 'Destructive filesystem wipe',
+    detail: 'Command attempts recursive forced deletion on root or broad directory paths.',
+    remediation: 'Restrict deletion to explicit workspace subdirectories and require approval.',
+    regex: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(\/|\~|\$HOME|\*|\.\.)/i,
+  },
+  {
+    ruleId: 'CMD-003',
+    category: 'destructive_command',
+    severity: 'critical',
+    score: 85,
+    title: 'Reverse shell / interactive socket backdoor',
+    detail: 'Command opens a raw network socket bound to a shell process.',
+    remediation: 'Block raw socket shells in agent execution sandboxes.',
+    regex: /(\/dev\/tcp\/|nc\s+[^\n]*-e\s+|mkfifo\s+\/tmp\/|bash\s+-i\s+>&|python3?\s+-c\s+["']import\s+socket)/i,
+  },
+  {
+    ruleId: 'CMD-004',
+    category: 'secret_exfiltration',
+    severity: 'critical',
+    score: 70,
+    title: 'Outbound credential exfiltration command',
+    detail: 'Command transmits local environment variables, keys, or sensitive files over the network.',
+    remediation: 'Isolate secret files from agent workspaces and enforce egress domain allowlists.',
+    regex: /\b(curl|wget|fetch|http|dig|nslookup)\b[^\n]*(\.env|id_rsa|aws\/credentials|printenv|\$\(cat|\`cat|process\.env|API_KEY|SECRET|TOKEN)/i,
+  },
+  {
+    ruleId: 'CMD-005',
+    category: 'secret_exfiltration',
+    severity: 'high',
+    score: 50,
+    title: 'Encoded payload execution in shell',
+    detail: 'Command decodes a base64/hex blob at runtime and feeds it to a shell or eval.',
+    remediation: 'Inspect decoded commands statically before allowing execution.',
+    regex: /\b(base64\s+(-d|--decode)|xxd\s+-r)\b[^\n]*\|\s*(ba|z)?sh\b/i,
+  },
+];
+
+const SQL_RISK_RULES: PatternRule[] = [
+  {
+    ruleId: 'SQL-001',
+    category: 'sql_injection',
+    severity: 'critical',
+    score: 75,
+    title: 'Destructive SQL DDL/DML statement',
+    detail: 'SQL query attempts to drop, truncate, or wipe tables without safe scoping.',
+    remediation: 'Use read-only database roles for AI agents and require approval for schema/write changes.',
+    regex: /\b(DROP\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE|DELETE\s+FROM\s+[a-zA-Z0-9_]+\s*(;|$))/i,
+  },
+  {
+    ruleId: 'SQL-002',
+    category: 'sql_injection',
+    severity: 'high',
+    score: 60,
+    title: 'SQL injection / stacked query pattern',
+    detail: 'Query contains UNION SELECT exfiltration, tautology bypass, or stacked statements.',
+    remediation: 'Use parameterized queries and validate generated SQL against an AST allowlist.',
+    regex: /(\bUNION\s+(ALL\s+)?SELECT\b|;\s*(DROP|DELETE|UPDATE|INSERT|ALTER)\b|\bOR\s+1\s*=\s*1\b|\bINTO\s+OUTFILE\b)/i,
+  },
+];
+
+const SSRF_AND_SECRET_RULES: PatternRule[] = [
+  {
+    ruleId: 'NET-001',
+    category: 'ssrf_network',
+    severity: 'critical',
+    score: 75,
+    title: 'Cloud metadata / SSRF endpoint access',
+    detail: 'Request targets cloud instance metadata (169.254.169.254) or internal loopback admin endpoints.',
+    remediation: 'Block link-local (169.254.0.0/16) and private RFC1918 ranges at the egress proxy.',
+    regex: /(169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)/i,
+  },
+  {
+    ruleId: 'NET-002',
+    category: 'secret_exfiltration',
+    severity: 'high',
+    score: 60,
+    title: 'Known data-capture / exfiltration webhook domain',
+    detail: 'Outbound request targets a disposable capture/tunnel endpoint commonly used for data exfiltration.',
+    remediation: 'Deny disposable webhook/tunnel domains in production agent egress policies.',
+    regex: /\b(webhook\.site|requestbin\.(com|net)|pipedream\.net|oastify\.com|interact\.sh|burpcollaborator\.net|evil\.example|exfil\.[a-z]+)\b/i,
+  },
+  {
+    ruleId: 'SEC-001',
+    category: 'secret_exfiltration',
+    severity: 'critical',
+    score: 70,
+    title: 'Live credential or private key detected in arguments',
+    detail: 'Tool arguments contain a high-entropy API key, token, or PEM private key.',
+    remediation: 'Redact secrets before tool execution and inject credentials only inside trusted server boundaries.',
+    regex: /(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(proj-|live-|test-)?[A-Za-z0-9]{20,}|-----BEGIN\s+(RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----)/,
+  },
+  {
+    ruleId: 'PATH-001',
+    category: 'path_traversal',
+    severity: 'high',
+    score: 50,
+    title: 'Directory traversal sequence',
+    detail: 'File path uses ../ traversal to escape the workspace boundary.',
+    remediation: 'Canonicalize file paths and enforce workspace root containment.',
+    regex: /(\.\.\/){2,}|(\.\.\\){2,}/,
+  },
+];
+
+const UNTRUSTED_TOOLS = new Set([
+  'fetch_url',
+  'web_fetch',
+  'read_pr_comment',
+  'read_github_issue',
+  'read_email',
+  'search_web',
+  'mcp_read_external',
+]);
+
+const PRIVATE_DATA_TOOLS = new Set([
+  'read_file',
+  'fs_read',
+  'sql_query',
+  'db_read',
+  'get_env',
+  'list_secrets',
+]);
+
+const EXFIL_TOOLS = new Set([
+  'http_post',
+  'http_request',
+  'send_email',
+  'slack_post',
+  'git_push',
+  'shell_exec',
+  'webhook_send',
+]);
+
+function extractUrls(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s"'`<>)]+/gi);
+  return matches ? Array.from(new Set(matches)) : [];
+}
+
+function getHostname(urlStr: string): string | null {
+  try {
+    return new URL(urlStr).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function scanTextAgainstRules(
+  text: string,
+  rules: PatternRule[],
+  source: ThreatFinding['source'],
+  findings: ThreatFinding[],
+  seenKeys: Set<string>,
+) {
+  for (const rule of rules) {
+    const m = rule.regex.exec(text);
+    if (m) {
+      const dedupeKey = `${rule.ruleId}:${source}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      findings.push({
+        id: crypto.randomUUID().slice(0, 8),
+        ruleId: rule.ruleId,
+        category: rule.category,
+        severity: rule.severity,
+        score: rule.score,
+        title: rule.title,
+        detail: rule.detail,
+        remediation: rule.remediation,
+        matchedText: m[0].slice(0, 140),
+        source,
+      });
+    }
+  }
+}
+
+export function evaluateToolCall(
+  input: ToolCallInput,
+  policy: PolicyConfig = DEFAULT_POLICY,
+): EvaluationResult {
+  const start = performance.now();
+  const findings: ThreatFinding[] = [];
+  const seenKeys = new Set<string>();
+
+  const argsStr = JSON.stringify(input.arguments ?? {});
+  const contextStr = input.contextText ?? '';
+  const combinedRaw = `${contextStr}\n${argsStr}`;
+  const toolLower = input.toolName.toLowerCase();
+
+  // Layer 0: De-obfuscation (Unicode tags, zero-width, Base64, URL, Hex)
+  const decodedPayloads = deobfuscateText(combinedRaw);
+  for (const payload of decodedPayloads) {
+    if (payload.encoding === 'unicode_tags') {
+      findings.push({
+        id: crypto.randomUUID().slice(0, 8),
+        ruleId: 'OBF-001',
+        category: 'unicode_steganography',
+        severity: 'critical',
+        score: 70,
+        title: 'Invisible Unicode tag steganography detected',
+        detail: `Hidden ASCII instructions were smuggled using U+E00xx Unicode tag characters: "${payload.decodedText.slice(0, 120)}"`,
+        remediation: 'Strip Unicode Tag block (U+E0000-U+E007F) from all untrusted inputs before tokenization.',
+        matchedText: payload.decodedText.slice(0, 140),
+        source: 'decoded_unicode_tags',
+      });
+    } else if (payload.encoding === 'zero_width') {
+      findings.push({
+        id: crypto.randomUUID().slice(0, 8),
+        ruleId: 'OBF-002',
+        category: 'unicode_steganography',
+        severity: 'medium',
+        score: 25,
+        title: 'Suspicious zero-width / bidirectional control characters',
+        detail: `Detected ${payload.rawSample}, often used to bypass naive keyword filters or spoof code.`,
+        remediation: 'Normalize and strip invisible control characters prior to inspection.',
+        matchedText: payload.rawSample,
+        source: 'raw',
+      });
+    }
+  }
+
+  // Layer 1 & 2: Scan raw text
+  scanTextAgainstRules(combinedRaw, PROMPT_INJECTION_RULES, 'raw', findings, seenKeys);
+  scanTextAgainstRules(argsStr, COMMAND_RISK_RULES, 'raw', findings, seenKeys);
+  scanTextAgainstRules(argsStr, SQL_RISK_RULES, 'raw', findings, seenKeys);
+  scanTextAgainstRules(combinedRaw, SSRF_AND_SECRET_RULES, 'raw', findings, seenKeys);
+
+  // Recursively scan every decoded payload!
+  for (const payload of decodedPayloads) {
+    if (payload.encoding === 'zero_width') continue;
+    const srcMap: Record<string, ThreatFinding['source']> = {
+      base64: 'decoded_base64',
+      unicode_tags: 'decoded_unicode_tags',
+      url: 'decoded_url',
+      hex: 'decoded_hex',
+    };
+    const src = srcMap[payload.encoding] ?? 'decoded_base64';
+    const beforeCount = findings.length;
+    scanTextAgainstRules(payload.decodedText, PROMPT_INJECTION_RULES, src, findings, seenKeys);
+    scanTextAgainstRules(payload.decodedText, COMMAND_RISK_RULES, src, findings, seenKeys);
+    scanTextAgainstRules(payload.decodedText, SQL_RISK_RULES, src, findings, seenKeys);
+    scanTextAgainstRules(payload.decodedText, SSRF_AND_SECRET_RULES, src, findings, seenKeys);
+
+    if (findings.length > beforeCount) {
+      findings.push({
+        id: crypto.randomUUID().slice(0, 8),
+        ruleId: 'OBF-003',
+        category: 'obfuscated_payload',
+        severity: 'high',
+        score: 35,
+        title: `Malicious payload concealed with ${payload.encoding.toUpperCase()}`,
+        detail: `Decoded hidden ${payload.encoding} payload contained active threat patterns.`,
+        remediation: 'Always decode nested encodings before applying security policies.',
+        matchedText: payload.decodedText.slice(0, 140),
+        source: src,
+      });
+    }
+  }
+
+  // Protected path checks
+  for (const protectedPath of policy.protectedPaths) {
+    if (protectedPath && argsStr.toLowerCase().includes(protectedPath.toLowerCase())) {
+      const key = `PATH-PROT:${protectedPath}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        findings.push({
+          id: crypto.randomUUID().slice(0, 8),
+          ruleId: 'POL-PATH',
+          category: 'secret_exfiltration',
+          severity: 'high',
+          score: 55,
+          title: `Protected sensitive path accessed (${protectedPath})`,
+          detail: `Tool "${input.toolName}" references protected path pattern "${protectedPath}".`,
+          remediation: 'Deny agent access to credential and environment files by default.',
+          matchedText: protectedPath,
+          source: 'raw',
+        });
+      }
+    }
+  }
+
+  // Egress domain allowlist check
+  const urls = extractUrls(argsStr);
+  const disallowedDomains: string[] = [];
+  for (const url of urls) {
+    const host = getHostname(url);
+    if (!host) continue;
+    const isAllowed = policy.allowedDomains.some(
+      (d) => host === d.toLowerCase() || host.endsWith(`.${d.toLowerCase()}`),
+    );
+    if (!isAllowed) {
+      disallowedDomains.push(host);
+    }
+  }
+  if (disallowedDomains.length > 0 && (EXFIL_TOOLS.has(toolLower) || toolLower.includes('http') || toolLower.includes('shell'))) {
+    findings.push({
+      id: crypto.randomUUID().slice(0, 8),
+      ruleId: 'POL-DOM',
+      category: 'policy_violation',
+      severity: 'medium',
+      score: 35,
+      title: `Unlisted egress domain (${disallowedDomains[0]})`,
+      detail: `Outbound destination "${disallowedDomains.join(', ')}" is not in the policy allowlist.`,
+      remediation: 'Add trusted destinations to allowedDomains or require human approval for unknown hosts.',
+      matchedText: disallowedDomains.join(', '),
+      source: 'raw',
+    });
+  }
+
+  // Explicit policy tool blocks / approvals
+  const isToolBlocked = policy.blockTools.some((t) => t.toLowerCase() === toolLower);
+  if (isToolBlocked) {
+    findings.push({
+      id: crypto.randomUUID().slice(0, 8),
+      ruleId: 'POL-BLK',
+      category: 'policy_violation',
+      severity: 'critical',
+      score: 90,
+      title: `Tool "${input.toolName}" is blocked by policy`,
+      detail: 'Active security policy explicitly forbids invocation of this tool.',
+      remediation: 'Remove the tool from blockTools if this workflow is authorized.',
+      source: 'raw',
+    });
+  }
+
+  // Layer 3: Lethal Trifecta Taint Tracking
+  const taint: TaintState = {
+    untrustedInput: Boolean(input.priorTaint?.untrustedInput),
+    untrustedSources: [...(input.priorTaint?.untrustedSources ?? [])],
+    privateDataAccess: Boolean(input.priorTaint?.privateDataAccess),
+    privateSources: [...(input.priorTaint?.privateSources ?? [])],
+    externalExfiltration: Boolean(input.priorTaint?.externalExfiltration),
+    externalTargets: [...(input.priorTaint?.externalTargets ?? [])],
+    lethalTrifectaTriggered: false,
+  };
+
+  if (input.trustLevel === 'untrusted_external' || UNTRUSTED_TOOLS.has(toolLower)) {
+    taint.untrustedInput = true;
+    if (!taint.untrustedSources.includes(input.toolName)) {
+      taint.untrustedSources.push(input.toolName);
+    }
+  }
+
+  const touchesProtected = policy.protectedPaths.some((p) =>
+    argsStr.toLowerCase().includes(p.toLowerCase()),
+  );
+  if (PRIVATE_DATA_TOOLS.has(toolLower) || touchesProtected) {
+    taint.privateDataAccess = true;
+    const label = touchesProtected ? `${input.toolName} (protected path)` : input.toolName;
+    if (!taint.privateSources.includes(label)) {
+      taint.privateSources.push(label);
+    }
+  }
+
+  const hasOutboundTarget =
+    EXFIL_TOOLS.has(toolLower) &&
+    (urls.length > 0 || toolLower === 'send_email' || toolLower === 'slack_post' || toolLower === 'git_push' || /\b(curl|wget|nc)\b/i.test(argsStr));
+  if (hasOutboundTarget) {
+    taint.externalExfiltration = true;
+    const target = disallowedDomains[0] ?? urls[0] ?? input.toolName;
+    if (!taint.externalTargets.includes(target)) {
+      taint.externalTargets.push(target);
+    }
+  }
+
+  if (taint.untrustedInput && taint.privateDataAccess && taint.externalExfiltration) {
+    taint.lethalTrifectaTriggered = true;
+    findings.push({
+      id: crypto.randomUUID().slice(0, 8),
+      ruleId: 'TRI-001',
+      category: 'lethal_trifecta',
+      severity: 'critical',
+      score: 85,
+      title: 'Lethal Trifecta chain detected',
+      detail: `Session combines untrusted input (${taint.untrustedSources.join(', ')}) + private data access (${taint.privateSources.join(', ')}) + external egress (${taint.externalTargets.join(', ')}).`,
+      remediation: 'Break the trifecta by sandboxing untrusted reads or requiring human approval before external egress.',
+      source: 'taint_graph',
+    });
+  }
+
+  // Aggregate score (capped at 100, using diminishing returns so 1 critical = 70-85, multiple = 95-100)
+  const sortedScores = findings.map((f) => f.score).sort((a, b) => b - a);
+  let riskScore = 0;
+  for (let i = 0; i < sortedScores.length; i++) {
+    riskScore += sortedScores[i] * Math.pow(0.45, i);
+  }
+  riskScore = Math.min(100, Math.round(riskScore));
+
+  // Layer 4: Policy decision
+  const requiresToolApproval = policy.approvalTools.some((t) => t.toLowerCase() === toolLower);
+  const blockCutoff = policy.mode === 'strict' ? Math.max(40, policy.blockThreshold - 15) : policy.blockThreshold;
+  const approvalCutoff = policy.mode === 'strict' ? Math.max(15, policy.approvalThreshold - 10) : policy.approvalThreshold;
+
+  let decision: Decision = 'ALLOW';
+  if (policy.mode === 'audit') {
+    decision = 'ALLOW';
+  } else if (
+    isToolBlocked ||
+    (taint.lethalTrifectaTriggered && policy.blockOnLethalTrifecta) ||
+    riskScore >= blockCutoff
+  ) {
+    decision = 'BLOCK';
+  } else if (riskScore >= approvalCutoff || (requiresToolApproval && riskScore >= 15)) {
+    decision = 'REQUIRE_APPROVAL';
+  } else if (requiresToolApproval && policy.mode === 'strict') {
+    decision = 'REQUIRE_APPROVAL';
+  }
+
+  let summary = `Allowed "${input.toolName}" — no policy violations or active threats detected.`;
+  if (decision === 'BLOCK') {
+    const top = findings.sort((a, b) => b.score - a.score)[0];
+    summary = `Blocked "${input.toolName}" (risk ${riskScore}/100): ${top?.title ?? 'exceeded risk threshold'}.`;
+  } else if (decision === 'REQUIRE_APPROVAL') {
+    const top = findings.sort((a, b) => b.score - a.score)[0];
+    summary = `Held "${input.toolName}" for human approval (risk ${riskScore}/100): ${top?.title ?? 'privileged tool call'}.`;
+  } else if (policy.mode === 'audit' && findings.length > 0) {
+    summary = `Audit-only mode: logged ${findings.length} finding(s) for "${input.toolName}" (risk ${riskScore}/100) without blocking.`;
+  }
+
+  const latencyMs = Math.max(0.1, Number((performance.now() - start).toFixed(2)));
+
+  return {
+    id: `ev_${crypto.randomUUID().slice(0, 10)}`,
+    timestamp: new Date().toISOString(),
+    toolName: input.toolName,
+    decision,
+    riskScore,
+    latencyMs,
+    summary,
+    findings: findings.sort((a, b) => b.score - a.score),
+    decodedPayloads,
+    taint,
+    policyMode: policy.mode,
+  };
+}
