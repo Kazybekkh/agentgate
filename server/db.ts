@@ -42,6 +42,12 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_logs_session_ts ON session_audit_logs (session_id, timestamp DESC);
 `);
 
+try {
+  db.exec('ALTER TABLE session_audit_logs ADD COLUMN would_decision TEXT');
+} catch {
+  // Column already exists
+}
+
 export const EMPTY_TAINT: import('../src/engine/types').TaintState = {
   untrustedInput: false,
   untrustedSources: [],
@@ -136,14 +142,15 @@ export function insertAuditLog(
   const sid = sanitizeSessionId(sessionId);
   db.prepare(
     `INSERT OR REPLACE INTO session_audit_logs
-      (id, session_id, timestamp, tool_name, decision, risk_score, latency_ms, summary, findings_count, lethal_trifecta, source, payload_preview)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, session_id, timestamp, tool_name, decision, would_decision, risk_score, latency_ms, summary, findings_count, lethal_trifecta, source, payload_preview)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     result.id,
     sid,
     result.timestamp,
     result.toolName.slice(0, 120),
     result.decision,
+    result.wouldDecision ?? null,
     result.riskScore,
     result.latencyMs,
     result.summary,
@@ -171,7 +178,7 @@ export function listAuditLogs(
   const sid = sanitizeSessionId(sessionId);
   const rows = db
     .prepare(
-      `SELECT id, timestamp, tool_name, decision, risk_score, latency_ms, summary, findings_count, lethal_trifecta, source, payload_preview
+      `SELECT id, timestamp, tool_name, decision, would_decision, risk_score, latency_ms, summary, findings_count, lethal_trifecta, source, payload_preview
        FROM session_audit_logs
        WHERE session_id = ?
        ORDER BY timestamp DESC
@@ -182,6 +189,7 @@ export function listAuditLogs(
     timestamp: string;
     tool_name: string;
     decision: AuditLogEntry['decision'];
+    would_decision: AuditLogEntry['decision'] | null;
     risk_score: number;
     latency_ms: number;
     summary: string;
@@ -218,6 +226,7 @@ export function listAuditLogs(
       timestamp: r.timestamp,
       toolName: r.tool_name,
       decision: r.decision,
+      wouldDecision: r.would_decision ?? undefined,
       riskScore: r.risk_score,
       latencyMs: r.latency_ms,
       summary: r.summary,

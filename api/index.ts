@@ -47,6 +47,7 @@ function recordLog(sid: string, result: EvaluationResult, source: AuditLogEntry[
     timestamp: result.timestamp,
     toolName: result.toolName.slice(0, 120),
     decision: result.decision,
+    wouldDecision: result.wouldDecision,
     riskScore: result.riskScore,
     latencyMs: result.latencyMs,
     summary: result.summary,

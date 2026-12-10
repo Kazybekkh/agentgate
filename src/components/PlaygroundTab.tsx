@@ -114,8 +114,15 @@ priorTaint = verdict.taint; // Carry cross-step Lethal Trifecta taint forward`;
   }
 
   async function resetTaint() {
-    await apiFetch('/api/taint/reset', { method: 'POST' });
-    setResult(null);
+    setError(null);
+    try {
+      const res = await apiFetch('/api/taint/reset', { method: 'POST' });
+      if (!res.ok) throw new Error(`Failed to reset taint (${res.status})`);
+      setResult(null);
+      setCopied(null);
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
 
   return (

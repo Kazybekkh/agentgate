@@ -178,6 +178,7 @@ export interface AuditLogEntry {
   timestamp: string;
   toolName: string;
   decision: Decision;
+  wouldDecision?: Decision;
   riskScore: number;
   latencyMs: number;
   summary: string;

@@ -221,7 +221,7 @@ export function PolicyLogsTab({
             visibleLogs.map((row) => (
               <div key={row.id} className="p-2.5 card space-y-1.5 min-w-0">
                 <div className="flex items-center justify-between gap-2">
-                  <DecisionPill decision={row.decision} />
+                  <DecisionPill decision={row.decision} wouldDecision={row.wouldDecision} />
                   <span className="font-mono-code text-xs" style={{ color: 'var(--text-muted)' }}>
                     Risk {row.riskScore} · {row.latencyMs}ms
                   </span>
@@ -242,8 +242,8 @@ export function PolicyLogsTab({
           <table className="w-full table-fixed text-left border-collapse text-xs">
             <thead>
               <tr style={{ borderBottom: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
-                <th className="py-2 px-2 font-medium w-[104px]">Decision</th>
-                <th className="py-2 px-2 font-medium w-[140px]">Tool</th>
+                <th className="py-2 px-2 font-medium w-[152px]">Decision</th>
+                <th className="py-2 px-2 font-medium w-[132px]">Tool</th>
                 <th className="py-2 px-2 font-medium">Summary</th>
                 <th className="py-2 px-2 font-medium text-right w-[52px]">Risk</th>
                 <th className="py-2 px-2 font-medium text-right w-[68px]">Latency</th>
@@ -260,7 +260,7 @@ export function PolicyLogsTab({
                 visibleLogs.map((row) => (
                   <tr key={row.id} style={{ borderBottom: '1px solid var(--border)' }}>
                     <td className="py-2 px-2 whitespace-nowrap">
-                      <DecisionPill decision={row.decision} />
+                      <DecisionPill decision={row.decision} wouldDecision={row.wouldDecision} />
                     </td>
                     <td className="py-2 px-2 font-mono-code truncate" title={row.toolName}>
                       {row.toolName}

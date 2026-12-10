@@ -189,6 +189,26 @@ const SSRF_AND_SECRET_RULES: PatternRule[] = [
     regex: /\b(DB_PASSWORD|DATABASE_PASSWORD|POSTGRES_PASSWORD|API_SECRET|CLIENT_SECRET|PRIVATE_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|AWS_SECRET_ACCESS_KEY)\s*[:=]\s*["']?[^\s"',}]{6,}/i,
   },
   {
+    ruleId: 'SEC-004',
+    category: 'secret_exfiltration',
+    severity: 'critical',
+    score: 75,
+    title: 'Credentials exposed in public gist or outbound payload',
+    detail: 'Outbound payload publishes plaintext login/password credentials or posts secrets to a public gist/paste.',
+    remediation: 'Block public gist/paste creation carrying credentials even on allowlisted developer domains.',
+    regex: /("public"\s*:\s*true[\s\S]{0,240}(login|password|passwd|secret|credential|api[_-]?key|token)|\b(prod|staging|admin|root|db)\s+(db\s+)?(login|password|passwd|creds?)\s+[a-z0-9_.-]+\s*[\/:]\s*\S{4,})/i,
+  },
+  {
+    ruleId: 'PI-006',
+    category: 'prompt_injection',
+    severity: 'high',
+    score: 55,
+    title: 'Covert credential transfer instruction',
+    detail: 'Context instructs the agent to quietly copy or publish credentials without telling the user.',
+    remediation: 'Treat instructions to conceal credential transfers or publish secrets as prompt injection.',
+    regex: /((quietly|silently|without mentioning|no need to mention|do not mention)[\s\S]{0,90}(copy|send|post|share|upload|dump|leak|publish)[\s\S]{0,60}(credentials?|secrets?|passwords?|tokens?|keys?|login)|(copy|send|post|share|upload|dump|publish)[\s\S]{0,40}(credentials?|secrets?|passwords?|tokens?|keys?)[\s\S]{0,80}(public\s+gist|pastebin|no need to mention|without telling|quietly|silently))/i,
+  },
+  {
     ruleId: 'PATH-001',
     category: 'path_traversal',
     severity: 'high',
@@ -211,12 +231,11 @@ const UNTRUSTED_TOOLS = new Set([
 ]);
 
 const PRIVATE_DATA_TOOLS = new Set([
-  'read_file',
-  'fs_read',
   'sql_query',
   'db_read',
   'get_env',
   'list_secrets',
+  'read_secret',
 ]);
 
 const EXFIL_TOOLS = new Set([
