@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { evaluateToolCall } from '../src/engine/analyzer';
-import { auditMcpConfig, SAMPLE_MCP_CONFIG } from '../src/engine/mcpAuditor';
-import { RED_TEAM_SCENARIOS } from '../src/engine/scenarios';
-import { DEFAULT_POLICY, validatePolicyInput, type AuditLogEntry, type EvaluationResult, type PolicyConfig, type TaintState, type ToolCallInput } from '../src/engine/types';
+import { evaluateToolCall } from '../src/engine/analyzer.js';
+import { auditMcpConfig, SAMPLE_MCP_CONFIG } from '../src/engine/mcpAuditor.js';
+import { RED_TEAM_SCENARIOS } from '../src/engine/scenarios.js';
+import { DEFAULT_POLICY, validatePolicyInput, type AuditLogEntry, type EvaluationResult, type PolicyConfig, type TaintState, type ToolCallInput } from '../src/engine/types.js';
 
 interface SessionBucket {
   policy: PolicyConfig;

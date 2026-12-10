@@ -1,4 +1,4 @@
-import type { DecodedPayload } from './types';
+import type { DecodedPayload } from './types.js';
 
 const BASE64_CANDIDATE_REGEX = /(?:^|[^A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})(?:$|[^A-Za-z0-9+/=])/g;
 const URL_ENCODED_REGEX = /(?:%[0-9a-fA-F]{2}){4,}/g;

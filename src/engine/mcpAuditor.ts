@@ -1,6 +1,6 @@
-import { DEFAULT_POLICY } from './analyzer';
-import { deobfuscateText } from './deobfuscate';
-import type { McpAuditReport, McpServerAudit, PolicyConfig, ThreatFinding } from './types';
+import { DEFAULT_POLICY } from './analyzer.js';
+import { deobfuscateText } from './deobfuscate.js';
+import type { McpAuditReport, McpServerAudit, PolicyConfig, ThreatFinding } from './types.js';
 
 function shortId(): string {
   return globalThis.crypto.randomUUID().slice(0, 8);

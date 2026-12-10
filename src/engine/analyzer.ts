@@ -1,4 +1,4 @@
-import { deobfuscateText } from './deobfuscate';
+import { deobfuscateText } from './deobfuscate.js';
 
 function shortId(): string {
   return globalThis.crypto.randomUUID().slice(0, 8);
@@ -12,9 +12,9 @@ import type {
   ThreatCategory,
   ThreatFinding,
   ToolCallInput,
-} from './types';
+} from './types.js';
 
-import { DEFAULT_POLICY } from './types';
+import { DEFAULT_POLICY } from './types.js';
 export { DEFAULT_POLICY };
 
 interface PatternRule {
